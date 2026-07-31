@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include <cstdlib>
 #include <map>
 #include <unordered_map>
 
@@ -952,7 +953,9 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
 
     // For msaa enabled buffers we can't perform a scaled blit to a simple sample buffer
     // First do an unscaled blit to a msaa resolved buffer
-    if (src.height != dst.height && src.width != dst.width && src.msaa_level > 1) {
+    // Packing one eye into a larger framebuffer is still a 1:1 blit.
+    if (src.msaa_level > 1 &&
+        (std::abs(srcX1 - srcX0) != std::abs(dstX1 - dstX0) || std::abs(srcY1 - srcY0) != std::abs(dstY1 - dstY0))) {
         // Start with the main buffer (0) as the msaa resolved buffer
         int fb_resolve_id = 0;
         FramebufferOGL fb_resolve = mFrameBuffers[fb_resolve_id];

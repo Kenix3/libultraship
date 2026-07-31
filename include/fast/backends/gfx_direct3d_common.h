@@ -167,6 +167,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     uint32_t mCurrentTextureIds[SHADER_MAX_TEXTURES] = {};
 
     std::vector<FramebufferDX11> mFrameBuffers;
+    TextureData mRegionResolve{};
 
     // Current state
 
