@@ -270,8 +270,27 @@ class ShaderCompiler {
             SPDLOG_CRITICAL("deko3d: cannot create the shader compiler thread (0x{:x})", rc);
             return;
         }
-        threadStart(&mThread);
+        rc = threadStart(&mThread);
+        if (R_FAILED(rc)) {
+            threadClose(&mThread);
+            SPDLOG_CRITICAL("deko3d: cannot start the shader compiler thread (0x{:x})", rc);
+            return;
+        }
         mStarted = true;
+    }
+
+    void Stop() {
+        if (!mStarted) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mJob = Job::Stopping;
+        }
+        mCv.notify_all();
+        threadWaitForExit(&mThread);
+        threadClose(&mThread);
+        mStarted = false;
     }
 
     // Returns the DKSH bytes for this stage and source, or an empty vector on failure.
@@ -324,7 +343,12 @@ class ShaderCompiler {
         SPDLOG_INFO("deko3d: uam ready");
         while (true) {
             std::unique_lock<std::mutex> lock(mMutex);
-            mCv.wait(lock, [this] { return mJob == Job::Queued; });
+            mCv.wait(lock, [this] { return mJob == Job::Queued || mJob == Job::Stopping; });
+            if (mJob == Job::Stopping) {
+                lock.unlock();
+                uam::shutdown();
+                return;
+            }
             mJob = Job::Compiling;
             const uam::Stage stage = mJobStage;
             const std::string* src = mJobSource;
@@ -357,7 +381,7 @@ class ShaderCompiler {
     std::condition_variable mCv;
     // The single job slot (one caller at a time: the render thread).
     //   Idle -> Queued (Get) -> Compiling (worker) -> Done (worker) -> Idle (Get takes the result)
-    enum class Job : uint8_t { Idle, Queued, Compiling, Done };
+    enum class Job : uint8_t { Idle, Queued, Compiling, Done, Stopping };
     Job mJob = Job::Idle;
     uam::Stage mJobStage = uam::Stage::Vertex;
     const std::string* mJobSource = nullptr;
@@ -669,6 +693,45 @@ struct GfxRenderingAPIDeko3d::Impl {
         fbs.resize(1); // framebuffer 0 = swapchain
         compiler.Start();
         SPDLOG_INFO("deko3d: renderer initialized");
+    }
+
+    ~Impl() {
+        compiler.Stop();
+        if (!device) {
+            return;
+        }
+        if (queue) {
+            if (swapchain) {
+                DestroySwapchain();
+            } else {
+                dkQueueWaitIdle(queue);
+            }
+        }
+        if (cmdbuf) {
+            dkCmdBufDestroy(cmdbuf);
+        }
+        if (queue) {
+            dkQueueDestroy(queue);
+        }
+        for (auto& slot : slots) {
+            for (auto block : slot.extraCmdMem) {
+                dkMemBlockDestroy(block);
+            }
+            if (slot.cmdMem) {
+                dkMemBlockDestroy(slot.cmdMem);
+            }
+            slot.upload.Destroy();
+        }
+        if (immCmdMem) {
+            dkMemBlockDestroy(immCmdMem);
+        }
+        for (const auto& block : images.blocks) {
+            dkMemBlockDestroy(block.mem);
+        }
+        codeHeap.Destroy();
+        descMem.Destroy();
+        readback.Destroy();
+        dkDeviceDestroy(device);
     }
 
     static void AddCmdMem(void* userData, DkCmdBuf cb, size_t minReqSize) {
