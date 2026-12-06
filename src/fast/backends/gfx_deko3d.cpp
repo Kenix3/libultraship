@@ -461,7 +461,11 @@ struct DeferredFree {
 
 struct FrameSlot {
     DkMemBlock cmdMem = nullptr;
-    std::vector<DkMemBlock> extraCmdMem;
+    struct CommandBlock {
+        DkMemBlock memory;
+        uint32_t size;
+    };
+    std::vector<CommandBlock> extraCmdMem;
     uint32_t extraCmdUsed = 0;
     MemRing upload;
     DkFence fence{};
@@ -714,8 +718,8 @@ struct GfxRenderingAPIDeko3d::Impl {
             dkQueueDestroy(queue);
         }
         for (auto& slot : slots) {
-            for (auto block : slot.extraCmdMem) {
-                dkMemBlockDestroy(block);
+            for (const auto& block : slot.extraCmdMem) {
+                dkMemBlockDestroy(block.memory);
             }
             if (slot.cmdMem) {
                 dkMemBlockDestroy(slot.cmdMem);
@@ -738,15 +742,21 @@ struct GfxRenderingAPIDeko3d::Impl {
         auto* self = static_cast<Impl*>(userData);
         FrameSlot* s = self->cur;
         const uint32_t need = AlignUp(std::max<uint32_t>(kCmdMemExtraChunk, (uint32_t)minReqSize), DK_MEMBLOCK_ALIGNMENT);
-        if (s->extraCmdUsed >= s->extraCmdMem.size()) {
-            DkMemBlockMaker m;
-            dkMemBlockMakerDefaults(&m, self->device, need);
-            m.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-            s->extraCmdMem.push_back(dkMemBlockCreate(&m));
-            SPDLOG_WARN("deko3d: command memory grew ({} extra chunks)", s->extraCmdMem.size());
+        const size_t index = s->extraCmdUsed++;
+        if (index == s->extraCmdMem.size() || s->extraCmdMem[index].size < need) {
+            DkMemBlockMaker maker;
+            dkMemBlockMakerDefaults(&maker, self->device, need);
+            maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            FrameSlot::CommandBlock block{ dkMemBlockCreate(&maker), need };
+            if (index == s->extraCmdMem.size()) {
+                s->extraCmdMem.push_back(block);
+            } else {
+                dkMemBlockDestroy(s->extraCmdMem[index].memory);
+                s->extraCmdMem[index] = block;
+            }
         }
-        DkMemBlock blk = s->extraCmdMem[s->extraCmdUsed++];
-        dkCmdBufAddMemory(cb, blk, 0, kCmdMemExtraChunk);
+        const auto& block = s->extraCmdMem[index];
+        dkCmdBufAddMemory(cb, block.memory, 0, block.size);
     }
 
     void CheckQueue(const char* where) {
@@ -1032,6 +1042,11 @@ struct GfxRenderingAPIDeko3d::Impl {
             return;
         }
         FrameSlot* s = cur ? cur : &slots[frameIndex % kFramesInFlight];
+        if (s->submitted) {
+            // Immediate readback may borrow the slot's overflow command memory.
+            dkFenceWait(&s->fence, -1);
+            s->submitted = false;
+        }
         cur = s;
         dkCmdBufClear(cmdbuf);
         s->extraCmdUsed = 0;
