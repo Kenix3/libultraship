@@ -1990,45 +1990,51 @@ struct GfxRenderingAPIDeko3d::Impl {
         if (curFb != 0) {
             StartDrawToFramebuffer(0, 0.0f);
         }
+        // Reserve all data for this draw together. A ring rollover between
+        // allocations would lose the earlier reservations and their bindings.
+        const auto vtxBytes = size_t(dd->TotalVtxCount) * sizeof(ImDrawVert);
+        const auto idxBytes = size_t(dd->TotalIdxCount) * sizeof(ImDrawIdx);
+        constexpr uint32_t vtxOffset = DK_UNIFORM_BUF_ALIGNMENT;
+        if (vtxBytes == 0 || idxBytes == 0 || vtxBytes > cur->upload.size || idxBytes > cur->upload.size) {
+            return;
+        }
+        const uint32_t idxOffset = AlignUp(vtxOffset + static_cast<uint32_t>(vtxBytes), 16);
+        const size_t packetBytes = idxOffset + idxBytes;
+        if (packetBytes > cur->upload.size) {
+            return;
+        }
+        uint8_t* cpu;
+        DkGpuAddr gpu;
+        if (UploadAlloc(static_cast<uint32_t>(packetBytes), DK_UNIFORM_BUF_ALIGNMENT, &cpu, &gpu) == UINT32_MAX) {
+            return;
+        }
+
+        // UploadAlloc can start a fresh command list. Emit barriers and bind
+        // state only after the ring reservation has succeeded.
         EmitPendingBarrier();
         if (shaderCodeDirty) {
             dkCmdBufBarrier(cmdbuf, DkBarrier_None, DkInvalidateFlags_Shader);
             shaderCodeDirty = false;
         }
 
-        // Upload all vertices and indices
-        const uint32_t vtxBytes = dd->TotalVtxCount * sizeof(ImDrawVert);
-        const uint32_t idxBytes = dd->TotalIdxCount * sizeof(ImDrawIdx);
-        uint8_t *vcpu, *icpu;
-        DkGpuAddr vgpu, igpu;
-        if (UploadAlloc(vtxBytes, 16, &vcpu, &vgpu) == UINT32_MAX ||
-            UploadAlloc(idxBytes, 16, &icpu, &igpu) == UINT32_MAX) {
-            return;
-        }
-        {
-            uint8_t* v = vcpu;
-            uint8_t* i = icpu;
-            for (int n = 0; n < dd->CmdListsCount; n++) {
-                const ImDrawList* cl = dd->CmdLists[n];
-                memcpy(v, cl->VtxBuffer.Data, cl->VtxBuffer.Size * sizeof(ImDrawVert));
-                memcpy(i, cl->IdxBuffer.Data, cl->IdxBuffer.Size * sizeof(ImDrawIdx));
-                v += cl->VtxBuffer.Size * sizeof(ImDrawVert);
-                i += cl->IdxBuffer.Size * sizeof(ImDrawIdx);
-            }
+        uint8_t* vertices = cpu + vtxOffset;
+        uint8_t* indices = cpu + idxOffset;
+        for (int n = 0; n < dd->CmdListsCount; n++) {
+            const ImDrawList* list = dd->CmdLists[n];
+            const size_t vertexBytes = list->VtxBuffer.Size * sizeof(ImDrawVert);
+            const size_t indexBytes = list->IdxBuffer.Size * sizeof(ImDrawIdx);
+            memcpy(vertices, list->VtxBuffer.Data, vertexBytes);
+            memcpy(indices, list->IdxBuffer.Data, indexBytes);
+            vertices += vertexBytes;
+            indices += indexBytes;
         }
 
-        // ImGui state
-        uint8_t* ucpu;
-        DkGpuAddr ugpu;
-        if (UploadAlloc(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT, &ucpu, &ugpu) == UINT32_MAX) {
-            return;
-        }
         // ImGui pixels (y down) -> clip space (y up on deko3d)
         const float L = dd->DisplayPos.x, T = dd->DisplayPos.y;
         const float R = L + dd->DisplaySize.x, B = T + dd->DisplaySize.y;
         float st[4] = { 2.0f / (R - L), -2.0f / (B - T), -(R + L) / (R - L), (B + T) / (B - T) };
-        memcpy(ucpu, st, sizeof(st));
-        dkCmdBufBindUniformBuffer(cmdbuf, DkStage_Vertex, 0, ugpu, DK_UNIFORM_BUF_ALIGNMENT);
+        memcpy(cpu, st, sizeof(st));
+        dkCmdBufBindUniformBuffer(cmdbuf, DkStage_Vertex, 0, gpu, DK_UNIFORM_BUF_ALIGNMENT);
         vsUboBound = false;
 
         DkShader const* shaders[2] = { &imguiProg.vs, &imguiProg.fs };
@@ -2036,8 +2042,9 @@ struct GfxRenderingAPIDeko3d::Impl {
         dkCmdBufBindVtxAttribState(cmdbuf, imguiProg.attribs, imguiProg.numAttribs);
         DkVtxBufferState vbs = { imguiProg.stride, 0 };
         dkCmdBufBindVtxBufferState(cmdbuf, &vbs, 1);
-        dkCmdBufBindVtxBuffer(cmdbuf, 0, vgpu, vtxBytes);
-        dkCmdBufBindIdxBuffer(cmdbuf, sizeof(ImDrawIdx) == 2 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32, igpu);
+        dkCmdBufBindVtxBuffer(cmdbuf, 0, gpu + vtxOffset, vtxBytes);
+        dkCmdBufBindIdxBuffer(cmdbuf, sizeof(ImDrawIdx) == 2 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32,
+                              gpu + idxOffset);
 
         DkRasterizerState rs;
         dkRasterizerStateDefaults(&rs);
