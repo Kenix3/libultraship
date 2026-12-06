@@ -1995,7 +1995,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         const auto vtxBytes = size_t(dd->TotalVtxCount) * sizeof(ImDrawVert);
         const auto idxBytes = size_t(dd->TotalIdxCount) * sizeof(ImDrawIdx);
         constexpr uint32_t vtxOffset = DK_UNIFORM_BUF_ALIGNMENT;
-        if (vtxBytes == 0 || idxBytes == 0 || vtxBytes > cur->upload.size || idxBytes > cur->upload.size) {
+        if (vtxBytes > cur->upload.size || idxBytes > cur->upload.size) {
             return;
         }
         const uint32_t idxOffset = AlignUp(vtxOffset + static_cast<uint32_t>(vtxBytes), 16);
@@ -2023,8 +2023,12 @@ struct GfxRenderingAPIDeko3d::Impl {
             const ImDrawList* list = dd->CmdLists[n];
             const size_t vertexBytes = list->VtxBuffer.Size * sizeof(ImDrawVert);
             const size_t indexBytes = list->IdxBuffer.Size * sizeof(ImDrawIdx);
-            memcpy(vertices, list->VtxBuffer.Data, vertexBytes);
-            memcpy(indices, list->IdxBuffer.Data, indexBytes);
+            if (vertexBytes != 0) {
+                memcpy(vertices, list->VtxBuffer.Data, vertexBytes);
+            }
+            if (indexBytes != 0) {
+                memcpy(indices, list->IdxBuffer.Data, indexBytes);
+            }
             vertices += vertexBytes;
             indices += indexBytes;
         }
