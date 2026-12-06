@@ -2010,6 +2010,10 @@ struct GfxRenderingAPIDeko3d::Impl {
 
         DkGpuAddr gpu;
         if (!preparedVertexAtlas.FindOrInsert(owner, packet, curProg->stride, gpu)) {
+            if (bytes > cur->upload.size) {
+                SPDLOG_ERROR("deko3d: prepared vertex packet exceeds the upload ring");
+                return;
+            }
             uint8_t* cpu;
             if (UploadAlloc(static_cast<uint32_t>(bytes), 16, &cpu, &gpu) == UINT32_MAX) {
                 return;
