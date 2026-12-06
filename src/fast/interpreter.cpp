@@ -3335,44 +3335,40 @@ void gfx_set_framebuffer(int fb, float noise_scale);
 void gfx_reset_framebuffer();
 void gfx_copy_framebuffer(int fb_dst_id, int fb_src_id, bool copyOnce, bool* hasCopiedPtr);
 
-// The main type of the handler function. These function will take a pointer to a pointer to a Gfx. It needs to be a
-// double pointer because we sometimes need to increment and decrement the underlying pointer Returns false if the
-// current opcode should be incremented after the handler ends.
-typedef bool (*GfxOpcodeHandlerFunc)(F3DGfx** gfx);
+// Opcode handlers operate synchronously on the Run caller. Some commands change the current display-list pointer.
+// A handler returns true when it has already advanced or replaced that pointer.
+using GfxOpcodeHandlerFunc = bool (*)(Interpreter&, F3DGfx**);
 
-bool gfx_load_ucode_handler_f3dex2(F3DGfx** cmd) {
-    Interpreter* gfx = mInstance.lock().get();
-    gfx->mRsp->fog_mul = 0;
-    gfx->mRsp->fog_offset = 0;
+bool gfx_load_ucode_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd) {
+    interpreter.mRsp->fog_mul = 0;
+    interpreter.mRsp->fog_offset = 0;
     return false;
 }
 
-bool gfx_cull_dl_handler_f3dex2(F3DGfx** cmd) {
+bool gfx_cull_dl_handler_f3dex2(Interpreter&, F3DGfx** cmd) {
     // TODO:
     return false;
 }
 
-bool gfx_marker_handler_otr(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_marker_handler_otr(Interpreter& interpreter, F3DGfx** cmd0) {
     (*cmd0)++;
     F3DGfx* cmd = (*cmd0);
-    gfx->mMarkerOn = true;
+    interpreter.mMarkerOn = true;
     return false;
 }
 
-bool gfx_invalidate_tex_cache_handler_f3dex2(F3DGfx** cmd) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_invalidate_tex_cache_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd) {
     const uintptr_t texAddr = (*cmd)->words.w1;
 
     if (texAddr == 0) {
-        gfx->TextureCacheClear();
+        interpreter.TextureCacheClear();
     } else {
-        gfx->TextureCacheDelete((const uint8_t*)texAddr);
+        interpreter.TextureCacheDelete((const uint8_t*)texAddr);
     }
     return false;
 }
 
-bool gfx_noop_handler_f3dex2(F3DGfx** cmd0) {
+bool gfx_noop_handler_f3dex2(Interpreter&, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     const char* filename = (const char*)(cmd)->words.w1;
     uint32_t p = C0(16, 8);
@@ -3389,59 +3385,55 @@ bool gfx_noop_handler_f3dex2(F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_mtx_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_mtx_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     uintptr_t mtxAddr = cmd->words.w1;
 
-    gfx->GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, (const int32_t*)gfx->SegAddr(mtxAddr));
+    interpreter.GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, (const int32_t*)interpreter.SegAddr(mtxAddr));
     return false;
 }
 // Seems to be the same for all other non F3DEX2 microcodes...
-bool gfx_mtx_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_mtx_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     uintptr_t mtxAddr = cmd->words.w1;
 
-    gfx->GfxSpMatrix(C0(16, 8), (const int32_t*)gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxSpMatrix(C0(16, 8), (const int32_t*)interpreter.SegAddr(cmd->words.w1));
     return false;
 }
 
-bool gfx_mtx_otr_filepath_handler_custom_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_mtx_otr_filepath_handler_custom_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     const char* fileName = (const char*)cmd->words.w1;
     const int32_t* mtx = (const int32_t*)sResourceManager->GetResourceRawPointer((const char*)fileName);
 
     if (mtx != NULL) {
-        gfx->GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, mtx);
+        interpreter.GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, mtx);
     }
 
     return false;
 }
 
-bool gfx_mtx_otr_filepath_handler_custom_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_mtx_otr_filepath_handler_custom_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     const char* fileName = (const char*)cmd->words.w1;
     const int32_t* mtx = (const int32_t*)sResourceManager->GetResourceRawPointer((const char*)fileName);
 
     if (mtx != NULL) {
-        gfx->GfxSpMatrix(C0(16, 8), mtx);
+        interpreter.GfxSpMatrix(C0(16, 8), mtx);
     }
 
     return false;
 }
 
-bool gfx_mtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
+bool gfx_mtx_otr_filepath_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     if (ucode_handler_index == ucode_f3dex2) {
-        return gfx_mtx_otr_filepath_handler_custom_f3dex2(cmd0);
+        return gfx_mtx_otr_filepath_handler_custom_f3dex2(interpreter, cmd0);
     } else {
-        return gfx_mtx_otr_filepath_handler_custom_f3d(cmd0);
+        return gfx_mtx_otr_filepath_handler_custom_f3d(interpreter, cmd0);
     }
 }
 
-bool gfx_mtx_otr_handler_custom_f3dex2(F3DGfx** cmd0) {
+bool gfx_mtx_otr_handler_custom_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     (*cmd0)++;
     F3DGfx* cmd = *cmd0;
 
@@ -3449,17 +3441,15 @@ bool gfx_mtx_otr_handler_custom_f3dex2(F3DGfx** cmd0) {
     const int32_t* mtx = (const int32_t*)sResourceManager->GetResourceRawPointer(hash);
 
     if (mtx != NULL) {
-        Interpreter* gfx = mInstance.lock().get();
         cmd--;
-        gfx->GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, mtx);
+        interpreter.GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, mtx);
         cmd++;
     }
 
     return false;
 }
 
-bool gfx_mtx_otr_handler_custom_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_mtx_otr_handler_custom_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     (*cmd0)++;
     F3DGfx* cmd = *cmd0;
 
@@ -3467,58 +3457,53 @@ bool gfx_mtx_otr_handler_custom_f3d(F3DGfx** cmd0) {
     const int32_t* mtx = (const int32_t*)sResourceManager->GetResourceRawPointer(hash);
     if (mtx != nullptr) {
         cmd--;
-        gfx->GfxSpMatrix(C0(16, 8), mtx);
+        interpreter.GfxSpMatrix(C0(16, 8), mtx);
         cmd++;
     }
     return false;
 }
 
-bool gfx_mtx_otr_handler_custom(F3DGfx** cmd0) {
+bool gfx_mtx_otr_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     if (ucode_handler_index == ucode_f3dex2) {
-        return gfx_mtx_otr_handler_custom_f3dex2(cmd0);
+        return gfx_mtx_otr_handler_custom_f3dex2(interpreter, cmd0);
     } else {
-        return gfx_mtx_otr_handler_custom_f3d(cmd0);
+        return gfx_mtx_otr_handler_custom_f3d(interpreter, cmd0);
     }
 }
 
-bool gfx_pop_mtx_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_pop_mtx_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpPopMatrix((uint32_t)(cmd->words.w1 / 64));
+    interpreter.GfxSpPopMatrix((uint32_t)(cmd->words.w1 / 64));
 
     return false;
 }
 
-bool gfx_pop_mtx_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_pop_mtx_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpPopMatrix(1);
+    interpreter.GfxSpPopMatrix(1);
 
     return false;
 }
 
-bool gfx_movemem_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_movemem_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpMovememF3dex2(C0(0, 8), C0(8, 8) * 8, gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxSpMovememF3dex2(C0(0, 8), C0(8, 8) * 8, interpreter.SegAddr(cmd->words.w1));
 
     return false;
 }
 
-bool gfx_movemem_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_movemem_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpMovememF3d(C0(16, 8), 0, gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxSpMovememF3d(C0(16, 8), 0, interpreter.SegAddr(cmd->words.w1));
 
     return false;
 }
 
-bool gfx_movemem_handler_otr(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_movemem_handler_otr(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
     const uint8_t index = C1(24, 8);
@@ -3530,19 +3515,18 @@ bool gfx_movemem_handler_otr(F3DGfx** cmd0) {
     const uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
     if (ucode_handler_index == ucode_f3dex2) {
-        gfx->GfxSpMovememF3dex2(index, offset, sResourceManager->GetResourceRawPointer(hash));
+        interpreter.GfxSpMovememF3dex2(index, offset, sResourceManager->GetResourceRawPointer(hash));
     } else {
         auto light = (Fast::LightEntry*)sResourceManager->GetResourceRawPointer(hash);
         uintptr_t data = (uintptr_t)&light->Ambient;
-        gfx->GfxSpMovememF3d(index, offset, (void*)(data + (hasOffset == 1 ? 0x8 : 0)));
+        interpreter.GfxSpMovememF3d(index, offset, (void*)(data + (hasOffset == 1 ? 0x8 : 0)));
     }
     return false;
 }
 
-bool gfx_push_shader(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_push_shader(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    const char* path = (const char*)gfx->SegAddr(cmd->words.w1);
+    const char* path = (const char*)interpreter.SegAddr(cmd->words.w1);
 
     if (!gfx_check_image_signature(path)) {
         SPDLOG_ERROR("G_PUSH_SHADER: Shader is not a valid OTR resource name, unable to register push shader");
@@ -3552,7 +3536,7 @@ bool gfx_push_shader(F3DGfx** cmd0) {
     path = &path[7];
 
     size_t shaderId = static_cast<size_t>(-1);
-    for (const auto& shader : gfx->mShaders) {
+    for (const auto& shader : interpreter.mShaders) {
         if (strcmp(shader.second, path) == 0) {
             shaderId = shader.first;
             break;
@@ -3560,20 +3544,19 @@ bool gfx_push_shader(F3DGfx** cmd0) {
     }
 
     if (shaderId == static_cast<size_t>(-1)) {
-        shaderId = gfx->mShadersIndex++;
-        gfx->mShaders[shaderId] = path;
+        shaderId = interpreter.mShadersIndex++;
+        interpreter.mShaders[shaderId] = path;
     }
 
-    gfx->mShaderStack.push(shaderId);
+    interpreter.mShaderStack.push(shaderId);
 
     return false;
 }
 
-bool gfx_pop_shader(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_pop_shader(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->mShaderStack.pop();
+    interpreter.mShaderStack.pop();
 
     return false;
 }
@@ -3590,72 +3573,64 @@ const char* gfx_get_shader(int16_t id) {
     return nullptr; // Use no shader
 }
 
-bool gfx_moveword_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_moveword_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpMovewordF3dex2(C0(16, 8), C0(0, 16), cmd->words.w1);
+    interpreter.GfxSpMovewordF3dex2(C0(16, 8), C0(0, 16), cmd->words.w1);
 
     return false;
 }
 
-bool gfx_moveword_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_moveword_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpMovewordF3d(C0(0, 8), C0(8, 16), cmd->words.w1);
+    interpreter.GfxSpMovewordF3d(C0(0, 8), C0(8, 16), cmd->words.w1);
 
     return false;
 }
 
-bool gfx_texture_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_texture_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTexture(C1(16, 16), C1(0, 16), C0(11, 3), C0(8, 3), C0(1, 7));
+    interpreter.GfxSpTexture(C1(16, 16), C1(0, 16), C0(11, 3), C0(8, 3), C0(1, 7));
 
     return false;
 }
 
 // Seems to be the same for all other non F3DEX2 microcodes...
-bool gfx_texture_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_texture_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTexture(C1(16, 16), C1(0, 16), C0(11, 3), C0(8, 3), C0(0, 8));
+    interpreter.GfxSpTexture(C1(16, 16), C1(0, 16), C0(11, 3), C0(8, 3), C0(0, 8));
 
     return false;
 }
 
 // Almost all versions of the microcode have their own version of this opcode
-bool gfx_vtx_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_vtx_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (const F3DVtx*)gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (const F3DVtx*)interpreter.SegAddr(cmd->words.w1));
 
     return false;
 }
 
-bool gfx_vtx_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_vtx_handler_f3dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    gfx->GfxSpVertex(C0(10, 6), C0(17, 7), (const F3DVtx*)gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxSpVertex(C0(10, 6), C0(17, 7), (const F3DVtx*)interpreter.SegAddr(cmd->words.w1));
 
     return false;
 }
 
-bool gfx_vtx_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_vtx_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpVertex((C0(0, 16)) / sizeof(F3DVtx), C0(16, 4), (const F3DVtx*)gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxSpVertex((C0(0, 16)) / sizeof(F3DVtx), C0(16, 4), (const F3DVtx*)interpreter.SegAddr(cmd->words.w1));
 
     return false;
 }
 
-bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_vtx_hash_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     // Offset added to the start of the vertices
     const uintptr_t offset = (*cmd0)->words.w1;
     // This is a two-part display list command, so increment the instruction pointer so we can get the CRC64
@@ -3668,7 +3643,7 @@ bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
     if (offset > 0xFFFFF) {
         (*cmd0)--;
         F3DGfx* cmd = *cmd0;
-        gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (F3DVtx*)offset);
+        interpreter.GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (F3DVtx*)offset);
         (*cmd0)++;
     } else {
         F3DVtx* vtx = (F3DVtx*)sResourceManager->GetResourceRawPointer(hash);
@@ -3682,15 +3657,14 @@ bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
             // TODO: WTF??
             cmd->words.w1 = (uintptr_t)vtx;
 
-            gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), vtx);
+            interpreter.GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), vtx);
             (*cmd0)++;
         }
     }
     return false;
 }
 
-bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_vtx_otr_filepath_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     char* fileName = (char*)cmd->words.w1;
     (*cmd0)++;
@@ -3701,11 +3675,11 @@ bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
     F3DVtx* vtx = (F3DVtx*)sResourceManager->GetResourceRawPointer((const char*)fileName);
     vtx += vtxDataOff;
 
-    gfx->GfxSpVertex(vtxCnt, vtxIdxOff, vtx);
+    interpreter.GfxSpVertex(vtxCnt, vtxIdxOff, vtx);
     return false;
 }
 
-bool gfx_dl_otr_filepath_handler_custom(F3DGfx** cmd0) {
+bool gfx_dl_otr_filepath_handler_custom(Interpreter&, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     char* fileName = (char*)cmd->words.w1;
     F3DGfx* nDL = (F3DGfx*)sResourceManager->GetResourceRawPointer((const char*)fileName);
@@ -3728,18 +3702,16 @@ bool gfx_dl_otr_filepath_handler_custom(F3DGfx** cmd0) {
 }
 
 // The original F3D microcode doesn't seem to have this opcode. Glide handles it as part of moveword
-bool gfx_modify_vtx_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_modify_vtx_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    gfx->GfxSpModifyVertex(C0(1, 15), C0(16, 8), (uint32_t)cmd->words.w1);
+    interpreter.GfxSpModifyVertex(C0(1, 15), C0(16, 8), (uint32_t)cmd->words.w1);
     return false;
 }
 
 // F3D, F3DEX, and F3DEX2 do the same thing but F3DEX2 has its own opcode number
-bool gfx_dl_handler_common(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_dl_handler_common(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    F3DGfx* subGFX = (F3DGfx*)gfx->SegAddr(cmd->words.w1);
+    F3DGfx* subGFX = (F3DGfx*)interpreter.SegAddr(cmd->words.w1);
     if (C0(16, 1) == 0) {
         // Push return address
         if (subGFX != nullptr) {
@@ -3753,7 +3725,7 @@ bool gfx_dl_handler_common(F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_dl_otr_hash_handler_custom(F3DGfx** cmd0) {
+bool gfx_dl_otr_hash_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     if (C0(16, 1) == 0) {
         // Push return address
@@ -3767,24 +3739,22 @@ bool gfx_dl_otr_hash_handler_custom(F3DGfx** cmd0) {
             g_exec_stack.call(cmd, gfx);
         }
     } else {
-        Interpreter* gfx = mInstance.lock().get();
         assert(0 && "????");
-        (*cmd0) = (F3DGfx*)gfx->SegAddr((*cmd0)->words.w1);
+        (*cmd0) = (F3DGfx*)interpreter.SegAddr((*cmd0)->words.w1);
         return true;
     }
     return false;
 }
-bool gfx_dl_index_handler(F3DGfx** cmd0) {
+bool gfx_dl_index_handler(Interpreter& interpreter, F3DGfx** cmd0) {
     // Compute seg addr by converting an index value to an offset value
     // handling 32 vs 64 bit size differences for Gfx
     // adding 1 to trigger the segaddr flow
-    Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = (*cmd0);
     uint8_t segNum = (uint8_t)(cmd->words.w1 >> 24);
     uint32_t index = (uint32_t)(cmd->words.w1 & 0x00FFFFFF);
     uintptr_t segAddr = (segNum << 24) | (index * sizeof(F3DGfx)) + 1;
 
-    F3DGfx* subGFX = (F3DGfx*)gfx->SegAddr(segAddr);
+    F3DGfx* subGFX = (F3DGfx*)interpreter.SegAddr(segAddr);
     if (C0(16, 1) == 0) {
         // Push return address
         if (subGFX != nullptr) {
@@ -3799,15 +3769,14 @@ bool gfx_dl_index_handler(F3DGfx** cmd0) {
 }
 
 // TODO handle special OTR opcodes later...
-bool gfx_pushcd_handler_custom(F3DGfx** cmd0) {
+bool gfx_pushcd_handler_custom(Interpreter&, F3DGfx** cmd0) {
     gfx_push_current_dir((char*)(*cmd0)->words.w1);
     return false;
 }
 
 // TODO handle special OTR opcodes later...
-bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
+bool gfx_branch_z_otr_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     // Push return address
-    Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = (*cmd0);
 
     uint8_t vbidx = (uint8_t)((*cmd0)->words.w0 & 0x00000FFF);
@@ -3815,8 +3784,8 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
 
     (*cmd0)++;
 
-    if (gfx->mRsp->loaded_vertices[vbidx].z <= zval ||
-        (gfx->mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
+    if (interpreter.mRsp->loaded_vertices[vbidx].z <= zval ||
+        (interpreter.mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
         F3DGfx* gfx = (F3DGfx*)sResourceManager->GetResourceRawPointer(hash);
@@ -3831,164 +3800,146 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
 }
 
 // F3D, F3DEX, and F3DEX2 do the same thing but F3DEX2 has its own opcode number
-bool gfx_end_dl_handler_common(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
-    gfx->mMarkerOn = false;
+bool gfx_end_dl_handler_common(Interpreter& interpreter, F3DGfx** cmd0) {
+    interpreter.mMarkerOn = false;
     g_exec_stack.ret();
     return true;
 }
 
-bool gfx_set_prim_depth_handler_rdp(F3DGfx** cmd) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_prim_depth_handler_rdp(Interpreter& interpreter, F3DGfx** cmd) {
     uint32_t w1 = (*cmd)->words.w1;
-    gfx->mRdp->prim_depth = (uint16_t)((w1 >> 16) & 0x7FFF); // Mask to 15 bits
+    interpreter.mRdp->prim_depth = (uint16_t)((w1 >> 16) & 0x7FFF); // Mask to 15 bits
     return false;
 }
 
 // Only on F3DEX2
-bool gfx_geometry_mode_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_geometry_mode_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpGeometryMode(~C0(0, 24), (uint32_t)cmd->words.w1);
+    interpreter.GfxSpGeometryMode(~C0(0, 24), (uint32_t)cmd->words.w1);
     return false;
 }
 
 // Only on F3DEX and older
-bool gfx_set_geometry_mode_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_geometry_mode_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpGeometryMode(0, (uint32_t)cmd->words.w1);
+    interpreter.GfxSpGeometryMode(0, (uint32_t)cmd->words.w1);
     return false;
 }
 
 // Only on F3DEX and older
-bool gfx_clear_geometry_mode_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_clear_geometry_mode_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpGeometryMode((uint32_t)cmd->words.w1, 0);
+    interpreter.GfxSpGeometryMode((uint32_t)cmd->words.w1, 0);
     return false;
 }
 
-bool gfx_tri1_otr_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tri1_otr_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
 
     F3DGfx* cmd = *cmd0;
     uint8_t v00 = (uint8_t)(cmd->words.w0 & 0x0000FFFF);
     uint8_t v01 = (uint8_t)(cmd->words.w1 >> 16);
     uint8_t v02 = (uint8_t)(cmd->words.w1 & 0x0000FFFF);
-    gfx->GfxSpTri1(v00, v01, v02, false);
+    interpreter.GfxSpTri1(v00, v01, v02, false);
 
     return false;
 }
 
-bool gfx_tri1_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tri1_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2, false);
+    interpreter.GfxSpTri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2, false);
 
     return false;
 }
 
-bool gfx_tri1_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tri1_handler_f3dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTri1(C1(17, 7), C1(9, 7), C1(1, 7), false);
+    interpreter.GfxSpTri1(C1(17, 7), C1(9, 7), C1(1, 7), false);
 
     return false;
 }
 
-bool gfx_tri1_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tri1_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTri1(C1(16, 8) / 10, C1(8, 8) / 10, C1(0, 8) / 10, false);
+    interpreter.GfxSpTri1(C1(16, 8) / 10, C1(8, 8) / 10, C1(0, 8) / 10, false);
 
     return false;
 }
 
 // F3DEX, and F3DEX2 share a tri2 function, however F3DEX has a different quad function.
-bool gfx_tri2_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tri2_handler_f3dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTri1(C0(17, 7), C0(9, 7), C0(1, 7), false);
-    gfx->GfxSpTri1(C1(17, 7), C1(9, 7), C1(1, 7), false);
+    interpreter.GfxSpTri1(C0(17, 7), C0(9, 7), C0(1, 7), false);
+    interpreter.GfxSpTri1(C1(17, 7), C1(9, 7), C1(1, 7), false);
     return false;
 }
 
-bool gfx_quad_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_quad_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2, false);
-    gfx->GfxSpTri1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2, false);
+    interpreter.GfxSpTri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2, false);
+    interpreter.GfxSpTri1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2, false);
     return false;
 }
 
-bool gfx_quad_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_quad_handler_f3dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpTri1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2, false);
-    gfx->GfxSpTri1(C1(16, 8) / 2, C1(0, 8) / 2, C1(24, 8) / 2, false);
+    interpreter.GfxSpTri1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2, false);
+    interpreter.GfxSpTri1(C1(16, 8) / 2, C1(0, 8) / 2, C1(24, 8) / 2, false);
     return false;
 }
 
-bool gfx_othermode_l_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_othermode_l_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpSetOtherMode(31 - C0(8, 8) - C0(0, 8), C0(0, 8) + 1, cmd->words.w1);
+    interpreter.GfxSpSetOtherMode(31 - C0(8, 8) - C0(0, 8), C0(0, 8) + 1, cmd->words.w1);
 
     return false;
 }
 
-bool gfx_othermode_l_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_othermode_l_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpSetOtherMode(C0(8, 8), C0(0, 8), cmd->words.w1);
+    interpreter.GfxSpSetOtherMode(C0(8, 8), C0(0, 8), cmd->words.w1);
 
     return false;
 }
 
-bool gfx_othermode_h_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_othermode_h_handler_f3dex2(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpSetOtherMode(63 - C0(8, 8) - C0(0, 8), C0(0, 8) + 1, (uint64_t)cmd->words.w1 << 32);
+    interpreter.GfxSpSetOtherMode(63 - C0(8, 8) - C0(0, 8), C0(0, 8) + 1, (uint64_t)cmd->words.w1 << 32);
 
     return false;
 }
 
 // Only on F3DEX and older
-bool gfx_set_geometry_mode_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_geometry_mode_handler_f3dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpGeometryMode(0, (uint32_t)cmd->words.w1);
+    interpreter.GfxSpGeometryMode(0, (uint32_t)cmd->words.w1);
     return false;
 }
 
 // Only on F3DEX and older
-bool gfx_clear_geometry_mode_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_clear_geometry_mode_handler_f3dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpGeometryMode((uint32_t)cmd->words.w1, 0);
+    interpreter.GfxSpGeometryMode((uint32_t)cmd->words.w1, 0);
     return false;
 }
 
-bool gfx_othermode_h_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_othermode_h_handler_f3d(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxSpSetOtherMode(C0(8, 8) + 32, C0(0, 8), (uint64_t)cmd->words.w1 << 32);
+    interpreter.GfxSpSetOtherMode(C0(8, 8) + 32, C0(0, 8), (uint64_t)cmd->words.w1 << 32);
 
     return false;
 }
@@ -4014,10 +3965,9 @@ static bool IsValidResolvedAddress(uintptr_t addr) {
 #endif
 }
 
-bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_timg_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    uintptr_t i = (uintptr_t)gfx->SegAddr(cmd->words.w1);
+    uintptr_t i = (uintptr_t)interpreter.SegAddr(cmd->words.w1);
 
     char* imgData = (char*)i;
     uint32_t texFlags = 0;
@@ -4030,7 +3980,7 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
     if ((i & 1) != 1) {
         if (gfx_check_image_signature(imgData) == 1) {
             std::shared_ptr<Fast::Texture> tex =
-                std::static_pointer_cast<Fast::Texture>(gfx->ResolveResourceCached(imgData));
+                std::static_pointer_cast<Fast::Texture>(interpreter.ResolveResourceCached(imgData));
 
             if (tex == nullptr) {
                 (*cmd0)++;
@@ -4052,12 +4002,12 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
         return false;
     }
 
-    gfx->GfxDpSetTextureImage(C0(21, 3), C0(19, 2), C0(0, 12) + 1, imgData, texFlags, rawTexMetdata, (void*)i);
+    interpreter.GfxDpSetTextureImage(C0(21, 3), C0(19, 2), C0(0, 12) + 1, imgData, texFlags, rawTexMetdata, (void*)i);
 
     return false;
 }
 
-bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
+bool gfx_set_timg_otr_hash_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     uintptr_t addr = (*cmd0)->words.w1;
     (*cmd0)++;
     uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (uint64_t)(*cmd0)->words.w1;
@@ -4108,8 +4058,7 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
         uint32_t width = C0(0, 12) + 1;
 
         if (tex != NULL) {
-            Interpreter* gfx = mInstance.lock().get();
-            gfx->GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata, tex);
+            interpreter.GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata, tex);
         }
     } else {
         SPDLOG_ERROR("G_SETTIMG_OTR_HASH: Texture is null");
@@ -4119,7 +4068,7 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
+bool gfx_set_timg_otr_filepath_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     const char* fileName = (char*)cmd->words.w1;
 
@@ -4129,7 +4078,6 @@ bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
     std::shared_ptr<Fast::Texture> texture =
         std::static_pointer_cast<Fast::Texture>(sResourceManager->LoadResourceProcess(fileName));
     if (texture != nullptr) {
-        Interpreter* gfx = mInstance.lock().get();
         texFlags = texture->Flags;
         rawTexMetadata.width = texture->Width;
         rawTexMetadata.height = texture->Height;
@@ -4142,58 +4090,55 @@ bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
         uint32_t size = C0(19, 2);
         uint32_t width = C0(0, 12) + 1;
 
-        gfx->GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata,
-                                  reinterpret_cast<char*>(texture->ImageData));
+        interpreter.GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata,
+                                         reinterpret_cast<char*>(texture->ImageData));
     } else {
         SPDLOG_ERROR("G_SETTIMG_OTR_FILEPATH: Texture is null");
     }
     return false;
 }
 
-bool gfx_set_fb_handler_custom(F3DGfx** cmd0) {
+bool gfx_set_fb_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    Interpreter* gfx = mInstance.lock().get();
-    gfx->Flush();
+    interpreter.Flush();
 
     if (cmd->words.w1) {
-        gfx->SetFrameBuffer((int32_t)cmd->words.w1, 1.0f);
-        gfx->mActiveFrameBuffer = gfx->mFrameBuffers.find((int32_t)cmd->words.w1);
-        gfx->mFbActive = true;
+        interpreter.SetFrameBuffer((int32_t)cmd->words.w1, 1.0f);
+        interpreter.mActiveFrameBuffer = interpreter.mFrameBuffers.find((int32_t)cmd->words.w1);
+        interpreter.mFbActive = true;
     } else {
-        gfx->ResetFrameBuffer();
-        gfx->mFbActive = false;
-        gfx->mActiveFrameBuffer = gfx->mFrameBuffers.end();
+        interpreter.ResetFrameBuffer();
+        interpreter.mFbActive = false;
+        interpreter.mActiveFrameBuffer = interpreter.mFrameBuffers.end();
     }
     return false;
 }
 
-bool gfx_reset_fb_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
-    gfx->Flush();
-    gfx->mFbActive = false;
-    gfx->mActiveFrameBuffer = gfx->mFrameBuffers.end();
-    gfx->mRapi->StartDrawToFramebuffer(gfx->mRendersToFb ? gfx->mGameFb : 0,
-                                       (float)gfx->mCurDimensions.height / gfx->mNativeDimensions.height);
+bool gfx_reset_fb_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
+    interpreter.Flush();
+    interpreter.mFbActive = false;
+    interpreter.mActiveFrameBuffer = interpreter.mFrameBuffers.end();
+    interpreter.mRapi->StartDrawToFramebuffer(interpreter.mRendersToFb ? interpreter.mGameFb : 0,
+                                              (float)interpreter.mCurDimensions.height /
+                                                  interpreter.mNativeDimensions.height);
     // Force viewport and scissor to reapply against the main framebuffer, in case a previous smaller
     // framebuffer truncated the values
-    gfx->mRdp->viewport_or_scissor_changed = true;
-    gfx->mRenderingState.viewport = {};
-    gfx->mRenderingState.scissor = {};
+    interpreter.mRdp->viewport_or_scissor_changed = true;
+    interpreter.mRenderingState.viewport = {};
+    interpreter.mRenderingState.scissor = {};
     return false;
 }
 
-bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_copy_fb_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     bool* hasCopiedPtr = (bool*)cmd->words.w1;
 
-    gfx->Flush();
-    gfx->CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
+    interpreter.Flush();
+    interpreter.CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
     return false;
 }
 
-bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_read_fb_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
     int32_t width, height;
@@ -4209,8 +4154,8 @@ bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
     width = C1(0, 16);
     height = C1(16, 16);
 
-    gfx->Flush();
-    gfx->mRapi->ReadFramebufferToCPU(fbId, width, height, rgba16Buffer);
+    interpreter.Flush();
+    interpreter.mRapi->ReadFramebufferToCPU(fbId, width, height, rgba16Buffer);
 
 #ifndef IS_BIGENDIAN
     // byteswap the output to BE
@@ -4224,12 +4169,11 @@ bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_register_blended_texture_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_register_blended_texture_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
     // Flush incase we are replacing a previous blended texture that hasn't been finialized to the GPU
-    gfx->Flush();
+    interpreter.Flush();
 
     char* timg = (char*)cmd->words.w1;
 
@@ -4247,43 +4191,39 @@ bool gfx_register_blended_texture_handler_custom(F3DGfx** cmd0) {
 
     // With no mask, we should clear the blended texture
     if (mask == nullptr) {
-        gfx->UnregisterBlendedTexture(timg);
+        interpreter.UnregisterBlendedTexture(timg);
     } else {
-        gfx->RegisterBlendedTexture(timg, mask, replacementTex);
+        interpreter.RegisterBlendedTexture(timg, mask, replacementTex);
     }
 
     return false;
 }
 
-bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_timg_fb_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->Flush();
-    gfx->mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
-    gfx->mRdp->textures_changed[0] = false;
-    gfx->mRdp->textures_changed[1] = false;
+    interpreter.Flush();
+    interpreter.mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
+    interpreter.mRdp->textures_changed[0] = false;
+    interpreter.mRdp->textures_changed[1] = false;
     return false;
 }
 
-bool gfx_set_grayscale_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_grayscale_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->mRdp->grayscale = cmd->words.w1;
+    interpreter.mRdp->grayscale = cmd->words.w1;
     return false;
 }
 
-bool gfx_load_block_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_load_block_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpLoadBlock(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
+    interpreter.GfxDpLoadBlock(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
     return false;
 }
 
-bool gfx_load_block_wide_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_load_block_wide_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
     uint32_t tile = cmd->words.w0 & 0x7;
@@ -4296,48 +4236,44 @@ bool gfx_load_block_wide_handler_rdp(F3DGfx** cmd0) {
     uint32_t ult = (cmd->words.w0 >> 0) & 0xFFFF;
     uint32_t dxt = (cmd->words.w1 >> 0) & 0xFFF;
 
-    gfx->GfxDpLoadBlock(tile, uls, ult, lrs, dxt);
+    interpreter.GfxDpLoadBlock(tile, uls, ult, lrs, dxt);
     return false;
 }
 
-bool gfx_load_tile_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_load_tile_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpLoadTile(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
+    interpreter.GfxDpLoadTile(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
     return false;
 }
 
-bool gfx_set_tile_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_tile_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetTile(C0(21, 3), C0(19, 2), C0(9, 9), C0(0, 9), C1(24, 3), C1(20, 4), C1(18, 2), C1(14, 4), C1(10, 4),
-                      C1(8, 2), C1(4, 4), C1(0, 4));
+    interpreter.GfxDpSetTile(C0(21, 3), C0(19, 2), C0(9, 9), C0(0, 9), C1(24, 3), C1(20, 4), C1(18, 2), C1(14, 4),
+                             C1(10, 4), C1(8, 2), C1(4, 4), C1(0, 4));
     return false;
 }
 
-bool gfx_set_tile_size_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_tile_size_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetTileSize(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
+    interpreter.GfxDpSetTileSize(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
     return false;
 }
 
-bool gfx_set_tile_size_interp_handler_rdp(F3DGfx** cmd0) {
+bool gfx_set_tile_size_interp_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    Interpreter* gfx = mInstance.lock().get();
 
-    if (gfx->mInterpolationIndex == gfx->mInterpolationIndexTarget) {
+    if (interpreter.mInterpolationIndex == interpreter.mInterpolationIndexTarget) {
         int tile = C1(24, 3);
-        gfx->GfxDpSetTileSize(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
+        interpreter.GfxDpSetTileSize(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
         ++(*cmd0);
-        memcpy(&gfx->mRdp->texture_tile[tile].uls, &(*cmd0)->words.w0, sizeof(float));
-        memcpy(&gfx->mRdp->texture_tile[tile].ult, &(*cmd0)->words.w1, sizeof(float));
+        memcpy(&interpreter.mRdp->texture_tile[tile].uls, &(*cmd0)->words.w0, sizeof(float));
+        memcpy(&interpreter.mRdp->texture_tile[tile].ult, &(*cmd0)->words.w1, sizeof(float));
         ++(*cmd0);
-        memcpy(&gfx->mRdp->texture_tile[tile].lrs, &(*cmd0)->words.w0, sizeof(float));
-        memcpy(&gfx->mRdp->texture_tile[tile].lrt, &(*cmd0)->words.w1, sizeof(float));
+        memcpy(&interpreter.mRdp->texture_tile[tile].lrs, &(*cmd0)->words.w0, sizeof(float));
+        memcpy(&interpreter.mRdp->texture_tile[tile].lrt, &(*cmd0)->words.w1, sizeof(float));
     } else {
         ++(*cmd0);
         ++(*cmd0);
@@ -4346,9 +4282,8 @@ bool gfx_set_tile_size_interp_handler_rdp(F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_set_tile_size_lerp_handler_rdp(F3DGfx** cmd0) {
+bool gfx_set_tile_size_lerp_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    Interpreter* gfx = mInstance.lock().get();
 
     int tile = C1(24, 3);
     float coords[8];
@@ -4358,54 +4293,49 @@ bool gfx_set_tile_size_lerp_handler_rdp(F3DGfx** cmd0) {
         memcpy(&coords[i + 1], &(*cmd0)->words.w1, sizeof(float));
     }
 
-    float t = gfx->mInterpolationT;
-    gfx->mRdp->texture_tile[tile].uls = coords[0] + t * (coords[4] - coords[0]);
-    gfx->mRdp->texture_tile[tile].ult = coords[1] + t * (coords[5] - coords[1]);
-    gfx->mRdp->texture_tile[tile].lrs = coords[2] + t * (coords[6] - coords[2]);
-    gfx->mRdp->texture_tile[tile].lrt = coords[3] + t * (coords[7] - coords[3]);
-    gfx->mRdp->textures_changed[0] = true;
-    gfx->mRdp->textures_changed[1] = true;
+    float t = interpreter.mInterpolationT;
+    interpreter.mRdp->texture_tile[tile].uls = coords[0] + t * (coords[4] - coords[0]);
+    interpreter.mRdp->texture_tile[tile].ult = coords[1] + t * (coords[5] - coords[1]);
+    interpreter.mRdp->texture_tile[tile].lrs = coords[2] + t * (coords[6] - coords[2]);
+    interpreter.mRdp->texture_tile[tile].lrt = coords[3] + t * (coords[7] - coords[3]);
+    interpreter.mRdp->textures_changed[0] = true;
+    interpreter.mRdp->textures_changed[1] = true;
 
     return false;
 }
 
-bool gfx_set_interpolation_index_target(F3DGfx** cmd0) {
+bool gfx_set_interpolation_index_target(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
-    Interpreter* gfx = mInstance.lock().get();
 
-    gfx->mInterpolationIndexTarget = cmd->words.w1;
+    interpreter.mInterpolationIndexTarget = cmd->words.w1;
     return false;
 }
 
-bool gfx_load_tlut_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_load_tlut_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpLoadTlut(C1(24, 3), C1(14, 10));
+    interpreter.GfxDpLoadTlut(C1(24, 3), C1(14, 10));
     return false;
 }
 
-bool gfx_set_env_color_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_env_color_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetEnvColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
+    interpreter.GfxDpSetEnvColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
     return false;
 }
 
-bool gfx_set_prim_color_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_prim_color_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetPrimColor(C0(8, 8), C0(0, 8), C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
+    interpreter.GfxDpSetPrimColor(C0(8, 8), C0(0, 8), C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
     return false;
 }
 
-bool gfx_set_fog_color_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_fog_color_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetFogColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
+    interpreter.GfxDpSetFogColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
     return false;
 }
 
@@ -4414,79 +4344,71 @@ bool gfx_set_fog_color_handler_rdp(F3DGfx** cmd0) {
 // gating from G_SETKEYR/GB (wR/wG/wB ignored) and the YUV->RGB matrix K0..K3
 // applied during texture sampling.
 // G_SETKEYR: w1 = [wR:12 | cR:8 | sR:8]
-bool gfx_set_key_r_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_key_r_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->mRdp->key_center.r = C1(8, 8);
-    gfx->mRdp->key_scale.r = C1(0, 8);
+    interpreter.mRdp->key_center.r = C1(8, 8);
+    interpreter.mRdp->key_scale.r = C1(0, 8);
     return false;
 }
 
 // G_SETKEYGB: w0 = [op:8 | wG:12 | _:4 | wB:12], w1 = [cG:8 | sG:8 | cB:8 | sB:8]
-bool gfx_set_key_gb_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_key_gb_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->mRdp->key_center.g = C1(24, 8);
-    gfx->mRdp->key_scale.g = C1(16, 8);
-    gfx->mRdp->key_center.b = C1(8, 8);
-    gfx->mRdp->key_scale.b = C1(0, 8);
+    interpreter.mRdp->key_center.g = C1(24, 8);
+    interpreter.mRdp->key_scale.g = C1(16, 8);
+    interpreter.mRdp->key_center.b = C1(8, 8);
+    interpreter.mRdp->key_scale.b = C1(0, 8);
     return false;
 }
 
 // G_SETCONVERT: w0 = [op:8 | k0:9 | k1:9 | k2_hi:4], w1 = [k2_lo:5 | k3:9 | k4:9 | k5:9]
 // K0..K5 are signed 9-bit values; sign-extend after decoding.
-bool gfx_set_convert_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_convert_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->mRdp->convert_k[0] = sign_extend_9(C0(13, 9));
-    gfx->mRdp->convert_k[1] = sign_extend_9(C0(4, 9));
+    interpreter.mRdp->convert_k[0] = sign_extend_9(C0(13, 9));
+    interpreter.mRdp->convert_k[1] = sign_extend_9(C0(4, 9));
     // k2 is split across w0 and w1
-    gfx->mRdp->convert_k[2] = sign_extend_9((C0(0, 4) << 5) | C1(27, 5));
-    gfx->mRdp->convert_k[3] = sign_extend_9(C1(18, 9));
-    gfx->mRdp->convert_k[4] = sign_extend_9(C1(9, 9));
-    gfx->mRdp->convert_k[5] = sign_extend_9(C1(0, 9));
+    interpreter.mRdp->convert_k[2] = sign_extend_9((C0(0, 4) << 5) | C1(27, 5));
+    interpreter.mRdp->convert_k[3] = sign_extend_9(C1(18, 9));
+    interpreter.mRdp->convert_k[4] = sign_extend_9(C1(9, 9));
+    interpreter.mRdp->convert_k[5] = sign_extend_9(C1(0, 9));
     return false;
 }
 
-bool gfx_set_blend_color_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_blend_color_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetBlendColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
+    interpreter.GfxDpSetBlendColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
     return false;
 }
 
-bool gfx_set_fill_color_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_fill_color_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetFillColor((uint32_t)cmd->words.w1);
+    interpreter.GfxDpSetFillColor((uint32_t)cmd->words.w1);
     return false;
 }
 
-bool gfx_set_intensity_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_intensity_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetGrayscaleColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
+    interpreter.GfxDpSetGrayscaleColor(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
     return false;
 }
 
-bool gfx_set_combine_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_combine_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
-    gfx->GfxDpSetCombineMode(
+    interpreter.GfxDpSetCombineMode(
         color_comb(C0(20, 4), C1(28, 4), C0(15, 5), C1(15, 3)), alpha_comb(C0(12, 3), C1(12, 3), C0(9, 3), C1(9, 3)),
         color_comb(C0(5, 4), C1(24, 4), C0(0, 5), C1(6, 3)), alpha_comb(C1(21, 3), C1(3, 3), C1(18, 3), C1(0, 3)));
     return false;
 }
 
-bool gfx_tex_rect_and_flip_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tex_rect_and_flip_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
     int32_t lrx, lry, tile, ulx, uly;
@@ -4507,12 +4429,11 @@ bool gfx_tex_rect_and_flip_handler_rdp(F3DGfx** cmd0) {
     dsdx = C1(16, 16);
     dtdy = C1(0, 16);
 
-    gfx->GfxDpTextureRectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == RDP_G_TEXRECTFLIP);
+    interpreter.GfxDpTextureRectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == RDP_G_TEXRECTFLIP);
     return false;
 }
 
-bool gfx_tex_rect_wide_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_tex_rect_wide_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
     int32_t lrx, lry, tile, ulx, uly;
@@ -4531,12 +4452,11 @@ bool gfx_tex_rect_wide_handler_custom(F3DGfx** cmd0) {
     ult = C0(0, 16);
     dsdx = C1(16, 16);
     dtdy = C1(0, 16);
-    gfx->GfxDpTextureRectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == RDP_G_TEXRECTFLIP);
+    interpreter.GfxDpTextureRectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == RDP_G_TEXRECTFLIP);
     return false;
 }
 
-bool gfx_image_rect_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_image_rect_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     int16_t tile, iw, ih;
     int16_t x0, y0, s0, t0;
@@ -4554,21 +4474,19 @@ bool gfx_image_rect_handler_custom(F3DGfx** cmd0) {
     y1 = C0(0, 16);
     s1 = C1(16, 16);
     t1 = C1(0, 16);
-    gfx->GfxDpImageRectangle(tile, iw, ih, x0, y0, s0, t0, x1, y1, s1, t1);
+    interpreter.GfxDpImageRectangle(tile, iw, ih, x0, y0, s0, t0, x1, y1, s1, t1);
 
     return false;
 }
 
-bool gfx_fill_rect_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_fill_rect_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->GfxDpFillRectangle(C1(12, 12), C1(0, 12), C0(12, 12), C0(0, 12));
+    interpreter.GfxDpFillRectangle(C1(12, 12), C1(0, 12), C0(12, 12), C0(0, 12));
     return false;
 }
 
-bool gfx_fill_wide_rect_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_fill_wide_rect_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
     int32_t lrx, lry, ulx, uly;
 
@@ -4577,84 +4495,76 @@ bool gfx_fill_wide_rect_handler_custom(F3DGfx** cmd0) {
     cmd = ++(*cmd0);
     ulx = (int32_t)(C0(0, 24) << 8) >> 8;
     uly = (int32_t)(C1(0, 24) << 8) >> 8;
-    gfx->GfxDpFillRectangle(ulx, uly, lrx, lry);
+    interpreter.GfxDpFillRectangle(ulx, uly, lrx, lry);
 
     return false;
 }
 
-bool gfx_SetScissor_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_SetScissor_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->GfxDpSetScissor(C1(24, 2), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
+    interpreter.GfxDpSetScissor(C1(24, 2), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
     return false;
 }
 
-bool gfx_set_z_img_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_z_img_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->GfxDpSetZImage(gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxDpSetZImage(interpreter.SegAddr(cmd->words.w1));
     return false;
 }
 
-bool gfx_set_c_img_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_set_c_img_handler_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->GfxDpSetColorImage(C0(21, 3), C0(19, 2), C0(0, 11), gfx->SegAddr(cmd->words.w1));
+    interpreter.GfxDpSetColorImage(C0(21, 3), C0(19, 2), C0(0, 11), interpreter.SegAddr(cmd->words.w1));
     return false;
 }
 
-bool gfx_rdp_set_other_mode_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_rdp_set_other_mode_rdp(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->GfxDpSetOtherMode(C0(0, 24), (uint32_t)cmd->words.w1);
+    interpreter.GfxDpSetOtherMode(C0(0, 24), (uint32_t)cmd->words.w1);
     return false;
 }
 
-bool gfx_bg_copy_handler_s2dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_bg_copy_handler_s2dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    if (!gfx->mMarkerOn) {
-        gfx->Gfxs2dexBgCopy((F3DuObjBg*)cmd->words.w1); // not gfx->SegAddr here it seems
+    if (!interpreter.mMarkerOn) {
+        interpreter.Gfxs2dexBgCopy((F3DuObjBg*)cmd->words.w1); // not interpreter.SegAddr here it seems
     }
     return false;
 }
 
-bool gfx_bg_1cyc_handler_s2dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_bg_1cyc_handler_s2dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->Gfxs2dexBg1cyc((F3DuObjBg*)cmd->words.w1);
+    interpreter.Gfxs2dexBg1cyc((F3DuObjBg*)cmd->words.w1);
     return false;
 }
 
-bool gfx_obj_rectangle_handler_s2dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_obj_rectangle_handler_s2dex(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    if (!gfx->mMarkerOn) {
-        gfx->Gfxs2dexRecyCopy((F3DuObjSprite*)cmd->words.w1); // not gfx->SegAddr here it seems
+    if (!interpreter.mMarkerOn) {
+        interpreter.Gfxs2dexRecyCopy((F3DuObjSprite*)cmd->words.w1); // not interpreter.SegAddr here it seems
     }
     return false;
 }
 
-bool gfx_extra_geometry_mode_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+bool gfx_extra_geometry_mode_handler_custom(Interpreter& interpreter, F3DGfx** cmd0) {
     F3DGfx* cmd = *(cmd0);
 
-    gfx->GfxSpExtraGeometryMode(~C0(0, 24), (uint32_t)cmd->words.w1);
+    interpreter.GfxSpExtraGeometryMode(~C0(0, 24), (uint32_t)cmd->words.w1);
     return false;
 }
 
-bool gfx_stubbed_command_handler(F3DGfx** cmd0) {
+bool gfx_stubbed_command_handler(Interpreter&, F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_spnoop_command_handler_f3dex2(F3DGfx** cmd0) {
+bool gfx_spnoop_command_handler_f3dex2(Interpreter&, F3DGfx** cmd0) {
     return false;
 }
 
@@ -4870,10 +4780,9 @@ const char* GfxGetOpcodeName(int8_t opcode) {
 
 // TODO, implement a system where we can get the current opcode handler by writing to the GWords. If the powers that be
 // are OK with that...
-static void gfx_set_ucode_handler(UcodeHandlers ucode) {
+static void gfx_set_ucode_handler(Interpreter& interpreter, UcodeHandlers ucode) {
     // Loaded ucode must be in range of the supported ucode_handlers
     assert(ucode < ucode_max);
-    Interpreter* gfx = mInstance.lock().get();
     ucode_handler_index = ucode;
 
     // Reset some RSP state values upon ucode load to deal with hardware quirks discovered by emulators
@@ -4883,21 +4792,21 @@ static void gfx_set_ucode_handler(UcodeHandlers ucode) {
         case ucode_f3dex:
         case ucode_f3dexb:
         case ucode_f3dex2:
-            gfx->mRsp->fog_mul = 0;
-            gfx->mRsp->fog_offset = 0;
+            interpreter.mRsp->fog_mul = 0;
+            interpreter.mRsp->fog_offset = 0;
             break;
         default:
             break;
     }
 }
 
-static void gfx_step() {
+static void gfx_step(Interpreter& interpreter) {
     auto& cmd = g_exec_stack.currCmd();
     auto cmd0 = cmd;
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
 
 #ifdef USE_GBI_TRACE
-    if (cmd->words.trace.valid && mConsoleVariable->GetInteger("gEnableGFXTrace", 0)) {
+    if (cmd->words.trace.valid && interpreter.mConsoleVariable->GetInteger("gEnableGFXTrace", 0)) {
 #define TRACE                                  \
     "\n====================================\n" \
     " - CMD: {:02X}\n"                         \
@@ -4910,7 +4819,7 @@ static void gfx_step() {
 #endif
 
     if (opcode == F3DEX2_G_LOAD_UCODE) {
-        gfx_set_ucode_handler((UcodeHandlers)(cmd->words.w0 & 0xFFFFFF));
+        gfx_set_ucode_handler(interpreter, (UcodeHandlers)(cmd->words.w0 & 0xFFFFFF));
         ++cmd;
         return;
         // Instead of having a handler for each ucode for switching ucode, just check for it early and return.
@@ -4932,16 +4841,16 @@ static void gfx_step() {
                 return;
             }
         }
-        if (otrHandlers.at(opcode).second(&cmd)) {
+        if (otrHandlers.at(opcode).second(interpreter, &cmd)) {
             return;
         }
     } else if (rdpHandlers.contains(opcode)) {
-        if (rdpHandlers.at(opcode).second(&cmd)) {
+        if (rdpHandlers.at(opcode).second(interpreter, &cmd)) {
             return;
         }
     } else if (ucode_handler_index < ucode_handlers.size()) {
         if (ucode_handlers[ucode_handler_index]->contains(opcode)) {
-            if (ucode_handlers[ucode_handler_index]->at(opcode).second(&cmd)) {
+            if (ucode_handlers[ucode_handler_index]->at(opcode).second(interpreter, &cmd)) {
                 return;
             }
         } else {
@@ -5209,7 +5118,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             }
             g_exec_stack.gfx_path.pop_back();
         }
-        gfx_step();
+        gfx_step(*this);
     }
 
     Flush();
