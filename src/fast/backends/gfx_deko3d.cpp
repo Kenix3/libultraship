@@ -64,10 +64,12 @@ namespace {
 // 1. Utilities
 // ---------------------------------------------------------------------------------------------
 
-constexpr uint32_t kFramesInFlight = 2;
+constexpr uint32_t kDefaultFrameSlots = 2;
+constexpr uint32_t kMaxFrameSlots = 3;
 constexpr uint32_t kCmdMemSize = 4 * 1024 * 1024;
 constexpr uint32_t kCmdMemExtraChunk = 1 * 1024 * 1024;
 constexpr uint32_t kUploadRingSize = 48 * 1024 * 1024;
+constexpr uint32_t kWideUploadRingSize = 64 * 1024 * 1024;
 constexpr uint32_t kImageHeapBlockSize = 64 * 1024 * 1024;
 constexpr uint32_t kCodeHeapSize = 32 * 1024 * 1024;
 constexpr uint32_t kReadbackSize = 8 * 1024 * 1024;
@@ -523,7 +525,11 @@ struct GfxRenderingAPIDeko3d::Impl {
     DkDevice device = nullptr;
     DkQueue queue = nullptr;
     DkCmdBuf cmdbuf = nullptr;
-    FrameSlot slots[kFramesInFlight];
+    FrameSlot slots[kMaxFrameSlots];
+    uint32_t frameSlotCount = kDefaultFrameSlots;
+    bool fenceBeforePresent = false;
+    bool stagingPrefixEnabled = false;
+    bool stagingPrefixSubmitted = false;
     uint32_t frameIndex = 0; // monotonic
     FrameSlot* cur = nullptr;
     FramePhase phase = FramePhase::Idle;
@@ -573,7 +579,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     // per-frame uniform buffers (bound once, updated with push constants)
     DkGpuAddr fsUbo = 0, vsUbo = 0;
     uint8_t* fsUboCpu = nullptr;          // CPU view of fsUbo (diagnostics)
-    uint8_t* slotFsUboCpu[kFramesInFlight] = {};
+    uint8_t* slotFsUboCpu[kMaxFrameSlots] = {};
     int uboDiagFrames = 0;           // > 0: log the fragment UBO after the first frames
     bool dumpedTexturedShader = true; // false: log the first textured shader's source
     FsParams fsParams{};
@@ -627,12 +633,23 @@ struct GfxRenderingAPIDeko3d::Impl {
         cm.cbAddMem = &Impl::AddCmdMem;
         cmdbuf = dkCmdBufCreate(&cm);
 
-        for (auto& s : slots) {
+        const auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
+        frameSlotCount = cvars->GetInteger("gSettings.Deko3d.ThreeFrameSlots", 0) != 0 ?
+                             kMaxFrameSlots : kDefaultFrameSlots;
+        fenceBeforePresent = cvars->GetInteger("gSettings.Deko3d.FenceBeforePresent", 0) != 0;
+        const bool wideStaging = cvars->GetInteger("gSettings.Deko3d.WideStaging", 0) != 0;
+        stagingPrefixEnabled = wideStaging && cvars->GetInteger("gSettings.Deko3d.SubmitStagingPrefix", 0) != 0;
+        const uint32_t stagingSize = wideStaging ? kWideUploadRingSize : kUploadRingSize;
+        SPDLOG_INFO("deko3d: {} frame slots, {} MiB staging per slot, pre-present fence={}, staging prefix={}",
+                    frameSlotCount, stagingSize >> 20, fenceBeforePresent, stagingPrefixEnabled);
+
+        for (uint32_t index = 0; index < frameSlotCount; ++index) {
+            auto& s = slots[index];
             DkMemBlockMaker m;
             dkMemBlockMakerDefaults(&m, device, kCmdMemSize);
             m.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
             s.cmdMem = dkMemBlockCreate(&m);
-            s.upload.Create(device, kUploadRingSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+            s.upload.Create(device, stagingSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
         }
 
         images.dev = device;
@@ -886,7 +903,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void StartFrame() {
-        const uint32_t slotIdx = frameIndex % kFramesInFlight;
+        const uint32_t slotIdx = frameIndex % frameSlotCount;
         cur = &slots[slotIdx];
         if (cur->submitted) {
             dkFenceWait(&cur->fence, -1);
@@ -902,6 +919,7 @@ struct GfxRenderingAPIDeko3d::Impl {
             uboDiagFrames--;
         }
         cur->upload.offset = 0;
+        stagingPrefixSubmitted = false;
 
         const bool wantVsync =
             Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1) != 0;
@@ -969,8 +987,14 @@ struct GfxRenderingAPIDeko3d::Impl {
         DKTRACE("submit + present");
         DkCmdList list = dkCmdBufFinishList(cmdbuf);
         dkQueueSubmitCommands(queue, list);
+        // The swapchain manages image presentation separately from frame storage.
+        if (fenceBeforePresent) {
+            dkQueueSignalFence(queue, &cur->fence, true);
+        }
         dkQueuePresentImage(queue, swapchain, swapSlot);
-        dkQueueSignalFence(queue, &cur->fence, true);
+        if (!fenceBeforePresent) {
+            dkQueueSignalFence(queue, &cur->fence, true);
+        }
         dkQueueFlush(queue);
         if (shoot) {
             dkQueueWaitIdle(queue);
@@ -1041,7 +1065,7 @@ struct GfxRenderingAPIDeko3d::Impl {
             EmitPendingBarrier();
             return;
         }
-        FrameSlot* s = cur ? cur : &slots[frameIndex % kFramesInFlight];
+        FrameSlot* s = cur ? cur : &slots[frameIndex % frameSlotCount];
         if (s->submitted) {
             // Immediate readback may borrow the slot's overflow command memory.
             dkFenceWait(&s->fence, -1);
@@ -1068,10 +1092,32 @@ struct GfxRenderingAPIDeko3d::Impl {
         phase = FramePhase::Idle;
     }
 
+    void MaybeSubmitStagingPrefix(uint32_t bytes, uint32_t alignment) {
+        if (!stagingPrefixEnabled || !Recording() || stagingPrefixSubmitted) {
+            return;
+        }
+        const auto& upload = cur->upload;
+        const size_t end = size_t(AlignUp(upload.offset, alignment)) + bytes;
+        if (end <= kUploadRingSize || end > upload.size) {
+            return;
+        }
+
+        CheckQueue("staging prefix");
+        // FinishList advances the recording cursor. The slot keeps both command
+        // and upload memory live until its fence retires the entire frame.
+        const DkCmdList list = dkCmdBufFinishList(cmdbuf);
+        if (list) {
+            stagingPrefixSubmitted = true;
+            dkQueueSubmitCommands(queue, list);
+            dkQueueFlush(queue);
+        }
+    }
+
     uint32_t UploadAlloc(uint32_t size, uint32_t align, uint8_t** cpuOut, DkGpuAddr* gpuOut) {
+        MaybeSubmitStagingPrefix(size, align);
         uint32_t off = cur->upload.Alloc(size, align);
         if (off == UINT32_MAX) {
-            SPDLOG_WARN("deko3d: upload ring full ({} MB), flushing", kUploadRingSize >> 20);
+            SPDLOG_WARN("deko3d: upload ring full ({} MiB), flushing", cur->upload.size >> 20);
             FlushAndWait();
             off = cur->upload.Alloc(size, align);
             if (off == UINT32_MAX) {
@@ -1085,7 +1131,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void DeferFree(const DeferredFree& d) {
-        FrameSlot& s = cur ? *cur : slots[frameIndex % kFramesInFlight];
+        FrameSlot& s = cur ? *cur : slots[frameIndex % frameSlotCount];
         s.deferred.push_back(d);
     }
 
