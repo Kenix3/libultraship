@@ -63,6 +63,12 @@ Fast3dWindow::Fast3dWindow() : Fast3dWindow(std::vector<std::shared_ptr<Ship::Gu
 
 Fast3dWindow::~Fast3dWindow() {
     SPDLOG_DEBUG("destruct fast3dwindow");
+#ifdef __SWITCH__
+    if (mRenderingApi && GetWindowBackend() == WindowBackend::FAST3D_SDL_DEKO3D) {
+        // The SDL EGL surface and deko3d swapchain share the default NWindow.
+        static_cast<GfxRenderingAPIDeko3d*>(mRenderingApi)->Shutdown();
+    }
+#endif
     mInterpreter->Destroy();
     delete mRenderingApi;
     delete mWindowManagerApi;

@@ -714,7 +714,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         SPDLOG_INFO("deko3d: renderer initialized");
     }
 
-    ~Impl() {
+    void Shutdown() {
         compiler.Stop();
         if (!device) {
             return;
@@ -751,6 +751,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         descMem.Destroy();
         readback.Destroy();
         dkDeviceDestroy(device);
+        device = nullptr;
     }
 
     static void AddCmdMem(void* userData, DkCmdBuf cb, size_t minReqSize) {
@@ -2108,7 +2109,13 @@ struct GfxRenderingAPIDeko3d::Impl {
 GfxRenderingAPIDeko3d::GfxRenderingAPIDeko3d() : mImpl(std::make_unique<Impl>()) {
 }
 
-GfxRenderingAPIDeko3d::~GfxRenderingAPIDeko3d() = default;
+GfxRenderingAPIDeko3d::~GfxRenderingAPIDeko3d() {
+    Shutdown();
+}
+
+void GfxRenderingAPIDeko3d::Shutdown() {
+    mImpl->Shutdown();
+}
 
 const char* GfxRenderingAPIDeko3d::GetName() {
     return "deko3d";

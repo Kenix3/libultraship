@@ -31,6 +31,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI {
   public:
     GfxRenderingAPIDeko3d();
     ~GfxRenderingAPIDeko3d() override;
+    void Shutdown();
 
     const char* GetName() override;
     int GetMaxTextureSize() override;
