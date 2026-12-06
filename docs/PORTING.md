@@ -96,6 +96,19 @@ Your port is responsible for implementing the game's audio pipeline and routing 
 
 ---
 
+## Nintendo Switch
+
+Use devkitPro with devkitA64, libnx, deko3d, Switch Mesa, and Switch glad. Configure the library with the Switch toolchain.
+
+```sh
+cmake -S . -B build-switch -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+  -DENABLE_SCRIPTING=OFF -DDISABLE_DLL_LOADER=ON -DLUS_BUILD_TESTS=OFF
+cmake --build build-switch --target libultraship
+```
+
+LibUltraShip uses SDL3 for input and deko3d for presentation on Switch. The consumer still links the library into its homebrew application and packages the NRO. The first build fetches pinned SDL3 and UAM source archives. Offline builds can supply the patched SDL3 source with `FETCHCONTENT_SOURCE_DIR_SDL3` and the UAM donor root with `FETCHCONTENT_SOURCE_DIR_DEKO3D_UAM`.
+
 ## Build Configuration Options
 
 Key CMake options that porters should be aware of:
