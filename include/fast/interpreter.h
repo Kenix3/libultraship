@@ -95,7 +95,6 @@ enum class ShaderOpts {
 struct ColorCombinerKey {
     uint64_t combine_mode;
     uint64_t options;
-    uint64_t shader_id;
 
 #ifdef __cplusplus
     auto operator<=>(const ColorCombinerKey&) const = default;
