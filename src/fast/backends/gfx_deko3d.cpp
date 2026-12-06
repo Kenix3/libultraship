@@ -11,17 +11,21 @@
 #include "fast/backends/gfx_deko3d.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 
 #include <switch.h>
+#include <unistd.h>
 #include <imgui.h>
 #include <prism/processor.h>
 #include <spdlog/spdlog.h>
@@ -351,6 +355,125 @@ struct ImageHeap {
 // 3. Shader compiler service
 // ---------------------------------------------------------------------------------------------
 
+struct DkshHeader {
+    uint32_t magic;
+    uint32_t headerSize;
+    uint32_t controlSize;
+    uint32_t codeSize;
+    uint32_t programOffset;
+    uint32_t programCount;
+};
+
+// The single-stage UAM output contains one 64-byte program record.
+// These are the fields needed to bounds-check its references into the code block.
+struct DkshProgramPrefix {
+    uint32_t type;
+    uint32_t entryPoint;
+    uint32_t registerCount;
+    uint32_t constBufferOffset;
+    uint32_t constBufferSize;
+};
+
+constexpr uint32_t kDkshMagic = 0x48534B44;
+constexpr uint32_t kDkshProgramSize = 64;
+constexpr uint32_t kDkshMaxCodeSize = kCodeHeapSize - DK_SHADER_CODE_UNUSABLE_SIZE;
+constexpr uint32_t kDkshMaxFileSize = kDkshMaxCodeSize + DK_SHADER_CODE_ALIGNMENT;
+static_assert(sizeof(DkshHeader) == 24 && sizeof(DkshProgramPrefix) == 20);
+
+std::optional<DkshHeader> ParseDksh(std::span<const uint8_t> data, uam::Stage stage) {
+    if (data.size() < sizeof(DkshHeader)) {
+        return std::nullopt;
+    }
+    DkshHeader header;
+    memcpy(&header, data.data(), sizeof(header));
+    // UAM rounds its one header and program record to one aligned control block.
+    if (header.magic != kDkshMagic || header.headerSize != sizeof(header) ||
+        header.controlSize != DK_SHADER_CODE_ALIGNMENT || header.controlSize > data.size() || header.codeSize == 0 ||
+        header.codeSize > kDkshMaxCodeSize || header.codeSize % DK_SHADER_CODE_ALIGNMENT != 0 ||
+        header.codeSize != data.size() - header.controlSize || header.programCount != 1 ||
+        header.programOffset < header.headerSize || header.programOffset % alignof(uint32_t) != 0 ||
+        header.programOffset > header.controlSize - kDkshProgramSize) {
+        return std::nullopt;
+    }
+
+    DkshProgramPrefix program;
+    memcpy(&program, data.data() + header.programOffset, sizeof(program));
+    const uint32_t expectedType = stage == uam::Stage::Vertex ? 0 : 1;
+    // Graphics code needs an NVIDIA shader header (80 bytes) and at least one instruction.
+    constexpr uint32_t minProgramSize = 80 + sizeof(uint64_t);
+    if (program.type != expectedType || program.entryPoint >= header.codeSize || program.entryPoint % 16 != 0 ||
+        minProgramSize > header.codeSize - program.entryPoint || program.registerCount < 4 ||
+        program.registerCount > 255 || program.constBufferOffset > header.codeSize ||
+        program.constBufferOffset % DK_SHADER_CODE_ALIGNMENT != 0 ||
+        program.constBufferSize > header.codeSize - program.constBufferOffset) {
+        return std::nullopt;
+    }
+    return header;
+}
+
+// An empty value represents an existing malformed file. An absent value means
+// that opening or reading the entry failed; it must not be removed as invalid.
+std::optional<std::vector<uint8_t>> ReadCachedDksh(const std::string& path, uam::Stage stage) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    const auto size = static_cast<std::streamoff>(stream.tellg());
+    if (size < 0) {
+        return std::nullopt;
+    }
+    if (size < static_cast<std::streamoff>(sizeof(DkshHeader)) || size > kDkshMaxFileSize) {
+        return std::vector<uint8_t>{};
+    }
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    stream.seekg(0);
+    if (!stream.read(reinterpret_cast<char*>(data.data()), size)) {
+        return std::nullopt;
+    }
+    if (!ParseDksh(data, stage)) {
+        return std::vector<uint8_t>{};
+    }
+    return data;
+}
+
+bool InstallCachedDksh(const std::string& path, std::span<const uint8_t> data, uam::Stage stage) {
+    if (!ParseDksh(data, stage)) {
+        return false;
+    }
+    std::string temporary = path + ".tmp.XXXXXX";
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) {
+        return false;
+    }
+
+    bool written = false;
+    if (auto* stream = fdopen(fd, "wb")) {
+        const bool complete = fwrite(data.data(), 1, data.size(), stream) == data.size();
+        const bool closed = fclose(stream) == 0;
+        written = complete && closed;
+    } else {
+        close(fd);
+    }
+    if (written) {
+        if (rename(temporary.c_str(), path.c_str()) == 0) {
+            return true;
+        }
+        // Horizon's filesystem can reject renames over an existing path.
+        // Remove only a file we can read and positively reject. The completed
+        // temporary still enters the cache through a same-directory rename.
+        if (errno == EEXIST) {
+            auto existing = ReadCachedDksh(path, stage);
+            if (existing && !existing->empty()) {
+                unlink(temporary.c_str());
+                return true;
+            }
+            if (existing && unlink(path.c_str()) == 0 && rename(temporary.c_str(), path.c_str()) == 0) {
+                return true;
+            }
+        }
+    }
+
+    unlink(temporary.c_str());
+    return false;
+}
+
 // uam is not reentrant and recurses deeply (Mesa's GLSL front end, nv50_ir): it runs on one
 // thread with an 8 MB stack. Callers block until their shader is ready; compiled shaders are
 // cached on the SD card so each combiner is compiled once per install.
@@ -398,14 +521,8 @@ class ShaderCompiler {
         snprintf(name, sizeof(name), "%016llx.dksh", (unsigned long long)key);
         const std::string path = mCacheDir + "/" + name;
 
-        {
-            std::ifstream f(path, std::ios::binary);
-            if (f) {
-                std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                if (data.size() > 24 && memcmp(data.data(), "DKSH", 4) == 0) {
-                    return data;
-                }
-            }
+        if (auto cached = ReadCachedDksh(path, stage); cached && !cached->empty()) {
+            return std::move(*cached);
         }
 
         if (!mStarted) {
@@ -421,9 +538,15 @@ class ShaderCompiler {
         mJob = Job::Idle;
         lock.unlock();
 
-        if (!result.empty()) {
-            std::ofstream f(path, std::ios::binary | std::ios::trunc);
-            f.write(reinterpret_cast<const char*>(result.data()), result.size());
+        if (result.empty()) {
+            return {};
+        }
+        if (!ParseDksh(result, stage)) {
+            SPDLOG_ERROR("deko3d: compiler returned malformed DKSH for {}", name);
+            return {};
+        }
+        if (!InstallCachedDksh(path, result, stage)) {
+            SPDLOG_WARN("deko3d: failed to install shader cache entry {}", name);
         }
         return result;
     }
@@ -481,15 +604,6 @@ class ShaderCompiler {
     uam::Stage mJobStage = uam::Stage::Vertex;
     const std::string* mJobSource = nullptr;
     std::vector<uint8_t> mJobResult;
-};
-
-struct DkshHeader {
-    uint32_t magic; // "DKSH"
-    uint32_t header_sz;
-    uint32_t control_sz;
-    uint32_t code_sz;
-    uint32_t programs_off;
-    uint32_t num_programs;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1740,22 +1854,19 @@ struct GfxRenderingAPIDeko3d::Impl {
         return processor.process();
     }
 
-    bool LoadDksh(const std::vector<uint8_t>& dksh, DkShader& out) {
-        if (dksh.size() < sizeof(DkshHeader)) {
-            return false;
-        }
-        DkshHeader hdr;
-        memcpy(&hdr, dksh.data(), sizeof(hdr));
-        if (hdr.magic != 0x48534B44 || hdr.control_sz + hdr.code_sz > dksh.size()) {
+    bool LoadDksh(const std::vector<uint8_t>& dksh, uam::Stage stage, DkShader& out) {
+        const auto header = ParseDksh(dksh, stage);
+        if (!header) {
             SPDLOG_ERROR("deko3d: bad DKSH");
             return false;
         }
-        uint32_t off = codeHeap.Alloc(hdr.code_sz, DK_SHADER_CODE_ALIGNMENT);
-        if (off == UINT32_MAX || off + hdr.code_sz + DK_SHADER_CODE_UNUSABLE_SIZE > codeHeap.size) {
+        const uint32_t off = AlignUp(codeHeap.offset, DK_SHADER_CODE_ALIGNMENT);
+        if (off > kDkshMaxCodeSize || header->codeSize > kDkshMaxCodeSize - off) {
             SPDLOG_CRITICAL("deko3d: shader code heap full");
             return false;
         }
-        memcpy(codeHeap.cpu + off, dksh.data() + hdr.control_sz, hdr.code_sz);
+        codeHeap.offset = off + header->codeSize;
+        memcpy(codeHeap.cpu + off, dksh.data() + header->controlSize, header->codeSize);
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, codeHeap.block, off);
         sm.control = dksh.data();
@@ -1842,7 +1953,8 @@ struct GfxRenderingAPIDeko3d::Impl {
         const auto vsBin = compiler.Get(uam::Stage::Vertex, vsSrc);
         const auto fsBin = compiler.Get(uam::Stage::Fragment, fsSrc);
         DKTRACE("dksh vs %zu fs %zu", vsBin.size(), fsBin.size());
-        prg.valid = !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, prg.vs) && LoadDksh(fsBin, prg.fs);
+        prg.valid = !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, uam::Stage::Vertex, prg.vs) &&
+                    LoadDksh(fsBin, uam::Stage::Fragment, prg.fs);
         DKTRACE("program valid %d", prg.valid ? 1 : 0);
         if (!prg.valid) {
             SPDLOG_ERROR("deko3d: shader {:016x}/{:016x} unavailable; its draws are skipped", id0, id1);
@@ -2063,8 +2175,8 @@ struct GfxRenderingAPIDeko3d::Impl {
         DKTRACE("ImGuiSetup");
         auto vsBin = compiler.Get(uam::Stage::Vertex, kImGuiVs);
         auto fsBin = compiler.Get(uam::Stage::Fragment, kImGuiFs);
-        imguiProg.valid =
-            !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, imguiProg.vs) && LoadDksh(fsBin, imguiProg.fs);
+        imguiProg.valid = !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, uam::Stage::Vertex, imguiProg.vs) &&
+                          LoadDksh(fsBin, uam::Stage::Fragment, imguiProg.fs);
         imguiProg.numAttribs = 3;
         imguiProg.attribs[0] =
             DkVtxAttribState{ 0, 0, offsetof(ImDrawVert, pos), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0 };
