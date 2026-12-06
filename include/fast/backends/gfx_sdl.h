@@ -74,6 +74,9 @@ class GfxWindowBackendSDL final : public GfxWindowBackend {
     void OnMouseButtonUp(int btn) const;
     void SyncFramerateWithTime() const;
 
+#ifdef __SWITCH__
+    bool mUseDeko3d = false;
+#endif
     SDL_Window* mWnd = nullptr;
     SDL_Rect mCursorClip{};
     SDL_GLContext mCtx = nullptr;

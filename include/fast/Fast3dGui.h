@@ -43,6 +43,11 @@ typedef struct {
             void* Window;           ///< SDL_Window*
             SDL_Renderer* Renderer; ///< SDL_Renderer* (for Metal layer)
         } Metal;
+#ifdef __SWITCH__
+        struct {
+            SDL_Window* Window;
+        } Deko3d;
+#endif
         struct {
             uint32_t Width;  ///< Framebuffer width in pixels.
             uint32_t Height; ///< Framebuffer height in pixels.

@@ -1,7 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 
-#if defined(ENABLE_OPENGL) || defined(__APPLE__)
+#if defined(ENABLE_OPENGL) || defined(__APPLE__) || defined(__SWITCH__)
 
 #ifdef __MINGW32__
 #define FOR_WINDOWS 1
@@ -28,6 +28,9 @@
 #include <SDL3/SDL.h>
 #include "fast/backends/gfx_metal.h"
 #include "ship/utils/macUtils.h"
+#elif defined(__SWITCH__)
+#include <SDL3/SDL.h>
+#include <glad/glad.h>
 #else
 #include <SDL3/SDL.h>
 #define GL_GLEXT_PROTOTYPES 1
@@ -36,6 +39,10 @@
 
 #include "ship/window/gui/Gui.h"
 #include "fast/Fast3dGui.h"
+#ifdef __SWITCH__
+#include <stdexcept>
+#include "ship/port/switch/SwitchImpl.h"
+#endif
 
 #ifdef _WIN32
 #include <WTypesbase.h>
@@ -219,6 +226,13 @@ GfxWindowBackendSDL::~GfxWindowBackendSDL() {
 }
 
 void GfxWindowBackendSDL::SetFullscreenImpl(bool on, bool call_callback) {
+#ifdef __SWITCH__
+    if (mUseDeko3d) {
+        // The console always scans out the swapchain fullscreen. Leave the
+        // SDL window resizable so the Switch driver reports dock transitions.
+        return;
+    }
+#endif
     if (mFullScreen == on) {
         return;
     }
@@ -333,8 +347,16 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
                                uint32_t height, int32_t posX, int32_t posY) {
     mWindowWidth = width;
     mWindowHeight = height;
+#ifdef __SWITCH__
+    mUseDeko3d = strcmp(gfxApiName, "deko3d") == 0;
+#endif
 
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+#ifdef __SWITCH__
+        if (mUseDeko3d) {
+            throw std::runtime_error(std::string("SDL video initialization failed: ") + SDL_GetError());
+        }
+#endif
         SPDLOG_ERROR("SDL video initialization failed: {}", SDL_GetError());
         return;
     }
@@ -342,7 +364,9 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
     SDL_SetEventEnabled(SDL_EVENT_DROP_FILE, true);
 
 #if defined(__APPLE__)
-    bool use_opengl = strcmp(gfxApiName, "OpenGL") == 0;
+    const bool use_opengl = strcmp(gfxApiName, "OpenGL") == 0;
+#elif defined(__SWITCH__)
+    const bool use_opengl = !mUseDeko3d;
 #else
     constexpr bool use_opengl = true;
 #endif
@@ -351,9 +375,12 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
         SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    } else {
+    }
+#ifdef __APPLE__
+    if (!use_opengl) {
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "metal");
     }
+#endif
 
 #if defined(__APPLE__)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG); // Always required on Mac
@@ -390,10 +417,13 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
 #endif
 
     if (use_opengl) {
-        flags = flags | SDL_WINDOW_OPENGL;
-    } else {
-        flags = flags | SDL_WINDOW_METAL;
+        flags |= SDL_WINDOW_OPENGL;
     }
+#ifdef __APPLE__
+    else {
+        flags |= SDL_WINDOW_METAL;
+    }
+#endif
 
     SDL_PropertiesID windowProperties = SDL_CreateProperties();
     SDL_SetStringProperty(windowProperties, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
@@ -402,9 +432,19 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
     SDL_SetNumberProperty(windowProperties, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, mWindowWidth);
     SDL_SetNumberProperty(windowProperties, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, mWindowHeight);
     SDL_SetNumberProperty(windowProperties, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags);
+#ifdef __SWITCH__
+    if (mUseDeko3d) {
+        SDL_SetBooleanProperty(windowProperties, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, true);
+    }
+#endif
     mWnd = SDL_CreateWindowWithProperties(windowProperties);
     SDL_DestroyProperties(windowProperties);
     if (mWnd == nullptr) {
+#ifdef __SWITCH__
+        if (mUseDeko3d) {
+            throw std::runtime_error(std::string("Could not create the deko3d input window: ") + SDL_GetError());
+        }
+#endif
         SPDLOG_ERROR("Error creating SDL window: {}", SDL_GetError());
         return;
     }
@@ -433,11 +473,22 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
 
         mCtx = SDL_GL_CreateContext(mWnd);
 
+#ifdef __SWITCH__
+        if (!mCtx || !SDL_GL_MakeCurrent(mWnd, mCtx)) {
+            throw std::runtime_error(std::string("Could not activate the SDL OpenGL context: ") + SDL_GetError());
+        }
+        if (!gladLoadGLLoader([](const char* name) { return reinterpret_cast<void*>(SDL_GL_GetProcAddress(name)); })) {
+            throw std::runtime_error("Could not load the Switch OpenGL entry points");
+        }
+#else
         SDL_GL_MakeCurrent(mWnd, mCtx);
+#endif
         SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
 
         window_impl.Opengl = { mWnd, mCtx };
-    } else {
+    }
+#ifdef __APPLE__
+    else {
         mRenderer = SDL_CreateRenderer(mWnd, nullptr);
         if (mRenderer == nullptr) {
             SPDLOG_ERROR("Error creating renderer: {}", SDL_GetError());
@@ -452,6 +503,12 @@ void GfxWindowBackendSDL::Init(const char* gameName, const char* gfxApiName, boo
         SDL_GetCurrentRenderOutputSize(mRenderer, &mWindowWidth, &mWindowHeight);
         window_impl.Metal = { mWnd, mRenderer };
     }
+#elif defined(__SWITCH__)
+    else {
+        mFullScreen = true;
+        window_impl.Deko3d = { mWnd };
+    }
+#endif
 
     if (mFast3dGui) {
         mFast3dGui->Init(window_impl);
@@ -551,6 +608,16 @@ void GfxWindowBackendSDL::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn), 
 }
 
 void GfxWindowBackendSDL::GetDimensions(uint32_t* width, uint32_t* height, int32_t* posX, int32_t* posY) {
+#ifdef __SWITCH__
+    if (mUseDeko3d) {
+        int displayWidth, displayHeight;
+        Ship::Switch::GetDisplaySize(&displayWidth, &displayHeight);
+        *width = displayWidth;
+        *height = displayHeight;
+        *posX = *posY = 0;
+        return;
+    }
+#endif
 #ifdef __APPLE__
     SDL_GetWindowSize(mWnd, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
 #else
@@ -560,6 +627,11 @@ void GfxWindowBackendSDL::GetDimensions(uint32_t* width, uint32_t* height, int32
 }
 
 void GfxWindowBackendSDL::SetDimensions(uint32_t width, uint32_t height, int32_t posX, int32_t posY) {
+#ifdef __SWITCH__
+    if (mUseDeko3d) {
+        return;
+    }
+#endif
     mWindowWidth = width;
     mWindowHeight = height;
     if (mWnd) {
@@ -754,6 +826,12 @@ void GfxWindowBackendSDL::SyncFramerateWithTime() const {
 }
 
 void GfxWindowBackendSDL::SwapBuffersBegin() {
+#ifdef __SWITCH__
+    if (mUseDeko3d) {
+        SyncFramerateWithTime();
+        return;
+    }
+#endif
     bool nextVsyncEnabled = mConsoleVariable->GetInteger(CVAR_VSYNC_ENABLED, 1);
 
     if (mVsyncEnabled != nextVsyncEnabled) {
@@ -810,7 +888,11 @@ void GfxWindowBackendSDL::Destroy() {
         SDL_DestroyWindow(mWnd);
         mWnd = nullptr;
     }
+#ifdef __SWITCH__
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+#else
     SDL_Quit();
+#endif
 }
 
 bool GfxWindowBackendSDL::IsFullscreen() {

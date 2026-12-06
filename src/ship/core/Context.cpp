@@ -19,6 +19,9 @@
 #include "ship/log/Logger.h"
 #include "ship/thread/ThreadPool.h"
 #include "ship/events/Events.h"
+#ifdef __SWITCH__
+#include "fast/Fast3dWindow.h"
+#endif
 #ifdef ENABLE_SCRIPTING
 #include "ship/scripting/ScriptLoader.h"
 #include "ship/security/Keystore.h"
@@ -63,7 +66,16 @@ Context::~Context() {
     }
     auto window = GetChildren().GetFirst<Window>();
     if (window) {
-        window->SaveWindowToConfig();
+#ifdef __SWITCH__
+        // The GUI holds a Window reference. Release graphics while SDL and
+        // logging still exist, independent of when that reference is released.
+        if (auto fastWindow = std::dynamic_pointer_cast<Fast::Fast3dWindow>(window)) {
+            fastWindow->ShutdownNativeRenderer();
+        } else
+#endif
+        {
+            window->SaveWindowToConfig();
+        }
     }
 
     auto config = GetChildren().GetFirst<Config>();

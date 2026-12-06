@@ -25,6 +25,9 @@
 
 #if defined(__ANDROID__) || defined(__IOS__)
 #include "ship/port/mobile/MobileImpl.h"
+#elif defined(__SWITCH__)
+#include "fast/backends/gfx_deko3d.h"
+#include <imgui_impl_sdl3.h>
 #endif
 
 #ifdef ENABLE_OPENGL
@@ -70,7 +73,7 @@ bool Fast3dGui::SupportsViewports() {
     }
 #endif
 
-#if defined(__ANDROID__) || defined(__IOS__)
+#if defined(__ANDROID__) || defined(__IOS__) || defined(__SWITCH__)
     return false;
 #endif
 
@@ -93,6 +96,9 @@ void Fast3dGui::HandleWindowEvents(Fast::WindowEvent event) {
 
     switch (window->GetWindowBackend()) {
         case WindowBackend::FAST3D_SDL_OPENGL:
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+#endif
         case WindowBackend::FAST3D_SDL_METAL: {
             ImGui_ImplSDL3_ProcessEvent(static_cast<const SDL_Event*>(event.Sdl.Event));
 #if defined(__ANDROID__) || defined(__IOS__)
@@ -119,6 +125,14 @@ void Fast3dGui::ImGuiWMInit() {
     mInterpreter = std::dynamic_pointer_cast<Fast3dWindow>(window)->GetInterpreterWeak();
 
     switch (window->GetWindowBackend()) {
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+            if (!ImGui_ImplSDL3_InitForOther(mImpl.Deko3d.Window)) {
+                throw std::runtime_error("Could not initialize the SDL3 ImGui backend for deko3d");
+            }
+            break;
+#endif
         case WindowBackend::FAST3D_SDL_OPENGL:
             SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
             if (mConsoleVariables->GetInteger(CVAR_ALLOW_BACKGROUND_INPUTS, 1)) {
@@ -151,6 +165,13 @@ void Fast3dGui::ImGuiWMInit() {
 void Fast3dGui::ImGuiWMShutdown() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            if (ImGui::GetIO().BackendPlatformUserData) {
+                ImGui_ImplSDL3_Shutdown();
+            }
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplSDL3_Shutdown();
@@ -231,6 +252,15 @@ void Fast3dGui::ImGuiBackendShutdown() {
 void Fast3dGui::ImGuiBackendNewFrame() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            // ImGui's core needs the atlas before NewFrame. The renderer
+            // uploads the texture lazily after it starts recording.
+            if (auto fonts = ImGui::GetIO().Fonts; !fonts->IsBuilt()) {
+                fonts->Build();
+            }
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplOpenGL3_NewFrame();
@@ -260,6 +290,9 @@ void Fast3dGui::ImGuiWMNewFrame() {
     switch (window->GetWindowBackend()) {
         case WindowBackend::FAST3D_SDL_OPENGL:
         case WindowBackend::FAST3D_SDL_METAL:
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+#endif
             ImGui_ImplSDL3_NewFrame();
             break;
 #ifdef ENABLE_DX11
@@ -277,16 +310,29 @@ void Fast3dGui::ImGuiWMNewFrame() {
 void Fast3dGui::RefreshImGuiGamepads() {
     auto window = mWindow;
     auto backend = window->GetWindowBackend();
-    if (backend != WindowBackend::FAST3D_SDL_OPENGL && backend != WindowBackend::FAST3D_SDL_METAL) {
-        return;
+    switch (backend) {
+        case WindowBackend::FAST3D_SDL_OPENGL:
+        case WindowBackend::FAST3D_SDL_METAL:
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+#endif
+            ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll, nullptr, 0);
+            break;
+        default:
+            break;
     }
-
-    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll, nullptr, 0);
 }
 
 void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            if (auto interpreter = mInterpreter.lock()) {
+                static_cast<GfxRenderingAPIDeko3d*>(interpreter->GetCurrentRenderingAPI())->ImGuiRenderDrawData(data);
+            }
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplOpenGL3_RenderDrawData(data);
@@ -449,7 +495,17 @@ void Fast3dGui::DrawGame() {
     uintptr_t fb = mWindow->GetGfxFrameBuffer();
     if (fb) {
         ImGui::SetCursorPos(pos);
-        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+        ImVec2 uv0(0.0f, 0.0f);
+        ImVec2 uv1(1.0f, 1.0f);
+#ifdef __SWITCH__
+        if (mWindow->GetWindowBackend() == WindowBackend::FAST3D_SDL_DEKO3D) {
+            auto* backend = static_cast<GfxRenderingAPIDeko3d*>(mInterpreter.lock()->GetCurrentRenderingAPI());
+            if (backend->IsFramebufferTextureFlipped(fb)) {
+                std::swap(uv0.y, uv1.y);
+            }
+        }
+#endif
+        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size, uv0, uv1);
     }
 
     ImGui::End();

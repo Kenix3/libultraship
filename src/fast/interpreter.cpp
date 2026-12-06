@@ -7,7 +7,9 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <stdio.h>
-#ifndef _WIN32
+#if defined(__SWITCH__)
+#include "ship/port/switch/SwitchImpl.h"
+#elif !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 
@@ -492,6 +494,12 @@ void Interpreter::TextureCacheClear() {
 }
 
 void Interpreter::ShaderCacheClear() {
+#ifdef __SWITCH__
+    Flush();
+    mColorCombinerPool.clear();
+    mPrevCombiner = mColorCombinerPool.end();
+    mRenderingState.mShaderProgram = nullptr;
+#endif
     mRapi->ClearShaderCache();
 }
 
@@ -4007,6 +4015,8 @@ static bool IsValidResolvedAddress(uintptr_t addr) {
     HMODULE module = nullptr;
     return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                               reinterpret_cast<LPCSTR>(addr), &module) != 0;
+#elif defined(__SWITCH__)
+    return Ship::Switch::IsModuleAddress(addr);
 #else
     // For non-Windows platforms, check whether the address belongs to a loaded object.
     Dl_info info;
@@ -5531,10 +5541,14 @@ extern "C" void gfx_texture_cache_clear() {
 
 extern "C" void gfx_shader_cache_clear() {
     auto instance = Fast::mInstance.lock().get();
+#ifdef __SWITCH__
+    instance->ShaderCacheClear();
+#else
     instance->mColorCombinerPool.clear();
     instance->mPrevCombiner = Fast::mInstance.lock().get()->mColorCombinerPool.end();
     instance->mRenderingState.mShaderProgram = nullptr;
     instance->mRapi->ClearShaderCache();
+#endif
 }
 
 extern "C" void gfx_register_fb_texture(const void* cpuAddr, int fbId) {
