@@ -149,3 +149,14 @@ window. Each setting defaults to `0`.
 
 These options change memory use and queue scheduling. Measure the application's
 own workloads before choosing defaults.
+
+For draws with stable packed geometry, deko3d ports can make an immutable
+handle with `GfxRenderingAPIDeko3d::PrepareVertices` and submit it with
+`DrawPreparedTriangles`. Optional live prefix and suffix spans are drawn
+around the prepared body. The complete packet must use the current shader's
+packed vertex format. The draw still uses the current rendering state.
+
+Set `gSettings.Deko3d.PreparedVertexAtlas` to `1` before window
+initialization to allocate a separate 16 MiB GPU vertex buffer. The
+renderer can reuse matching packets from this buffer across frames. A
+disabled or full buffer uses the regular per-frame upload path.

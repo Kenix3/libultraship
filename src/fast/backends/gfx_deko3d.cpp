@@ -69,6 +69,9 @@ constexpr uint32_t kCmdMemSize = 4 * 1024 * 1024;
 constexpr uint32_t kCmdMemExtraChunk = 1 * 1024 * 1024;
 constexpr uint32_t kUploadRingSize = 48 * 1024 * 1024;
 constexpr uint32_t kWideUploadRingSize = 64 * 1024 * 1024;
+constexpr uint32_t kPreparedVertexAtlasSize = 16 * 1024 * 1024;
+constexpr size_t kPreparedVertexAtlasEntries = 512;
+constexpr size_t kPreparedVertexBoundaryLimit = 1024;
 constexpr uint32_t kImageHeapBlockSize = 64 * 1024 * 1024;
 constexpr uint32_t kCodeHeapSize = 32 * 1024 * 1024;
 constexpr uint32_t kReadbackSize = 8 * 1024 * 1024;
@@ -169,6 +172,98 @@ struct MemRing {
         offset = off + sz;
         return off;
     }
+};
+
+// A draw may contain live packed data around a reusable body. The three spans
+// describe the bytes explicitly, so neither path can read unfilled vertices.
+struct VertexPacket {
+    std::span<const std::byte> prefix, body, suffix;
+
+    size_t Size() const {
+        return prefix.size() + body.size() + suffix.size();
+    }
+
+    void CopyTo(uint8_t* destination) const {
+        if (!prefix.empty()) {
+            memcpy(destination, prefix.data(), prefix.size());
+        }
+        if (!body.empty()) {
+            memcpy(destination + prefix.size(), body.data(), body.size());
+        }
+        if (!suffix.empty()) {
+            memcpy(destination + prefix.size() + body.size(), suffix.data(), suffix.size());
+        }
+    }
+};
+
+class PreparedVertexAtlas {
+  public:
+    void Init(DkDevice device) {
+        mMemory.Create(device, kPreparedVertexAtlasSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    }
+
+    // Only called after all GPU submissions using this block have retired.
+    void Destroy() {
+        mPackets.clear();
+        mMemory.Destroy();
+    }
+
+    bool FindOrInsert(const std::shared_ptr<const std::vector<float>>& owner, const VertexPacket& packet,
+                      uint32_t stride, DkGpuAddr& gpu) {
+        const size_t bytes = packet.Size();
+        const size_t boundaryBytes = packet.prefix.size() + packet.suffix.size();
+        if (!mMemory.block || packet.body.size() < boundaryBytes || boundaryBytes > kPreparedVertexBoundaryLimit) {
+            return false;
+        }
+
+        const auto [first, end] = mPackets.equal_range(owner.get());
+        size_t versions = 0;
+        for (auto it = first; it != end; ++it, ++versions) {
+            const auto& resident = it->second;
+            if (resident.bytes == bytes && resident.prefixBytes == packet.prefix.size() && resident.stride == stride &&
+                (packet.prefix.empty() ||
+                 memcmp(resident.boundaries.data(), packet.prefix.data(), packet.prefix.size()) == 0) &&
+                (packet.suffix.empty() || memcmp(resident.boundaries.data() + resident.prefixBytes,
+                                                 packet.suffix.data(), packet.suffix.size()) == 0)) {
+                gpu = mMemory.gpu + resident.offset;
+                SPDLOG_DEBUG("deko3d: reused prepared vertex packet at {}, {} bytes", resident.offset, bytes);
+                return true;
+            }
+        }
+        if (versions >= 2 || mPackets.size() >= kPreparedVertexAtlasEntries || bytes > mMemory.size) {
+            return false;
+        }
+
+        // Append in separate pages. Recorded and submitted draws can keep every
+        // previous address, even across command-list splits and slot reuse.
+        const uint32_t offset = mMemory.Alloc(static_cast<uint32_t>(bytes), DK_MEMBLOCK_ALIGNMENT);
+        if (offset == UINT32_MAX) {
+            return false;
+        }
+        Entry entry{ owner, offset, bytes, packet.prefix.size(), stride, {} };
+        entry.boundaries.reserve(boundaryBytes);
+        entry.boundaries.insert(entry.boundaries.end(), packet.prefix.begin(), packet.prefix.end());
+        entry.boundaries.insert(entry.boundaries.end(), packet.suffix.begin(), packet.suffix.end());
+        packet.CopyTo(mMemory.cpu + offset);
+        mPackets.emplace(owner.get(), std::move(entry));
+        gpu = mMemory.gpu + offset;
+        SPDLOG_DEBUG("deko3d: cached prepared vertex packet at {}, {} bytes", offset, bytes);
+        return true;
+    }
+
+  private:
+    struct Entry {
+        // Keeping the owner alive prevents pointer reuse from aliasing old GPU bytes.
+        std::shared_ptr<const std::vector<float>> owner;
+        uint32_t offset;
+        size_t bytes;
+        size_t prefixBytes;
+        uint32_t stride;
+        std::vector<std::byte> boundaries;
+    };
+
+    MemRing mMemory;
+    std::unordered_multimap<const std::vector<float>*, Entry> mPackets;
 };
 
 struct ImageAlloc {
@@ -544,6 +639,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     };
     std::vector<PendingUpload> pendingUploads;
 
+    PreparedVertexAtlas preparedVertexAtlas;
     ImageHeap images;
     MemRing codeHeap;
     MemRing descMem; // image descriptors, then sampler descriptors
@@ -650,6 +746,10 @@ struct GfxRenderingAPIDeko3d::Impl {
             s.upload.Create(device, stagingSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
         }
 
+        if (cvars->GetInteger("gSettings.Deko3d.PreparedVertexAtlas", 0) != 0) {
+            preparedVertexAtlas.Init(device);
+        }
+
         images.dev = device;
         codeHeap.Create(device, kCodeHeapSize,
                         DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
@@ -747,6 +847,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         for (const auto& block : images.blocks) {
             dkMemBlockDestroy(block.mem);
         }
+        preparedVertexAtlas.Destroy();
         codeHeap.Destroy();
         descMem.Destroy();
         readback.Destroy();
@@ -1889,9 +1990,39 @@ struct GfxRenderingAPIDeko3d::Impl {
             return;
         }
         memcpy(cpu, vbo, bytes);
+        DrawPackedTriangles(gpu, bytes, numTris);
+    }
+
+    void DrawPreparedTriangles(const std::shared_ptr<const std::vector<float>>& owner, std::span<const float> prefix,
+                               std::span<const float> suffix) {
+        if (!Recording() || !curProg || !curProg->valid || !owner || owner->empty()) {
+            return;
+        }
+
+        const VertexPacket packet{ std::as_bytes(prefix), std::as_bytes(std::span<const float>(*owner)),
+                                   std::as_bytes(suffix) };
+        const size_t bytes = packet.Size();
+        const size_t triangleBytes = size_t(curProg->stride) * 3;
+        if (triangleBytes == 0 || bytes % triangleBytes != 0 || bytes > UINT32_MAX) {
+            SPDLOG_ERROR("deko3d: invalid prepared vertex layout");
+            return;
+        }
+
+        DkGpuAddr gpu;
+        if (!preparedVertexAtlas.FindOrInsert(owner, packet, curProg->stride, gpu)) {
+            uint8_t* cpu;
+            if (UploadAlloc(static_cast<uint32_t>(bytes), 16, &cpu, &gpu) == UINT32_MAX) {
+                return;
+            }
+            packet.CopyTo(cpu);
+        }
+        DrawPackedTriangles(gpu, static_cast<uint32_t>(bytes), bytes / triangleBytes);
+    }
+
+    void DrawPackedTriangles(DkGpuAddr gpu, uint32_t bytes, size_t numTris) {
         if (!curProg->layoutChecked) {
             curProg->layoutChecked = true;
-            const uint32_t vboFloats = (uint32_t)(lenFloats / (numTris * 3));
+            const uint32_t vboFloats = (uint32_t)((bytes / sizeof(float)) / (numTris * 3));
             const uint32_t progFloats = curProg->stride / 4;
             static int reported = 0;
             if (vboFloats != progFloats && reported < 6) {
@@ -2225,6 +2356,23 @@ void GfxRenderingAPIDeko3d::SetUseAlpha(bool useAlpha) {
 
 void GfxRenderingAPIDeko3d::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     mImpl->DrawTriangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
+}
+
+GfxRenderingAPIDeko3d::PreparedVertices::PreparedVertices(std::shared_ptr<const std::vector<float>> vertices)
+    : mVertices(std::move(vertices)) {
+}
+
+GfxRenderingAPIDeko3d::PreparedVertices GfxRenderingAPIDeko3d::PrepareVertices(std::span<const float> vertices) {
+    auto copy = std::make_shared<std::vector<float>>(vertices.size());
+    if (!vertices.empty()) {
+        memcpy(copy->data(), vertices.data(), vertices.size_bytes());
+    }
+    return PreparedVertices(std::move(copy));
+}
+
+void GfxRenderingAPIDeko3d::DrawPreparedTriangles(const PreparedVertices& vertices, std::span<const float> prefix,
+                                                  std::span<const float> suffix) {
+    mImpl->DrawPreparedTriangles(vertices.mVertices, prefix, suffix);
 }
 
 void GfxRenderingAPIDeko3d::Init() {

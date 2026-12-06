@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +53,21 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI {
     void SetScissor(int x, int y, int width, int height) override;
     void SetUseAlpha(bool useAlpha) override;
     void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+    // The handle owns a private immutable copy of already packed vertices.
+    class PreparedVertices {
+      private:
+        friend class GfxRenderingAPIDeko3d;
+        explicit PreparedVertices(std::shared_ptr<const std::vector<float>> vertices);
+        std::shared_ptr<const std::vector<float>> mVertices;
+    };
+
+    static PreparedVertices PrepareVertices(std::span<const float> vertices);
+
+    // Submits one draw in prefix/body/suffix order using the current pipeline state.
+    // The concatenation must contain a whole number of triangles in the current
+    // program's vertex layout. Prefix and suffix are read only during the call.
+    void DrawPreparedTriangles(const PreparedVertices& vertices, std::span<const float> prefix = {},
+                               std::span<const float> suffix = {});
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
