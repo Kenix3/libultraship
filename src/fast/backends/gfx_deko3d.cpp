@@ -48,12 +48,12 @@ const char* gfx_get_shader(int16_t id);
 
 // Bring-up trace: straight to stderr (nxlink), only for the first frames
 static int gDkTraceFrames = 0; // set > 0 to trace the first frames
-#define DKTRACE(...)                                  \
-    do {                                              \
-        if (gDkTraceFrames > 0) {                     \
+#define DKTRACE(...)                                   \
+    do {                                               \
+        if (gDkTraceFrames > 0) {                      \
             fprintf(stderr, "[dktrace] " __VA_ARGS__); \
-            fputc('\n', stderr);                     \
-        }                                             \
+            fputc('\n', stderr);                       \
+        }                                              \
     } while (0)
 
 namespace Fast {
@@ -576,9 +576,9 @@ struct GfxRenderingAPIDeko3d::Impl {
 
     // per-frame uniform buffers (bound once, updated with push constants)
     DkGpuAddr fsUbo = 0, vsUbo = 0;
-    uint8_t* fsUboCpu = nullptr;          // CPU view of fsUbo (diagnostics)
+    uint8_t* fsUboCpu = nullptr; // CPU view of fsUbo (diagnostics)
     uint8_t* slotFsUboCpu[kMaxFrameSlots] = {};
-    int uboDiagFrames = 0;           // > 0: log the fragment UBO after the first frames
+    int uboDiagFrames = 0;            // > 0: log the fragment UBO after the first frames
     bool dumpedTexturedShader = true; // false: log the first textured shader's source
     FsParams fsParams{};
     bool fsParamsDirty = true;
@@ -632,8 +632,8 @@ struct GfxRenderingAPIDeko3d::Impl {
         cmdbuf = dkCmdBufCreate(&cm);
 
         const auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
-        frameSlotCount = cvars->GetInteger("gSettings.Deko3d.ThreeFrameSlots", 0) != 0 ?
-                             kMaxFrameSlots : kDefaultFrameSlots;
+        frameSlotCount =
+            cvars->GetInteger("gSettings.Deko3d.ThreeFrameSlots", 0) != 0 ? kMaxFrameSlots : kDefaultFrameSlots;
         fenceBeforePresent = cvars->GetInteger("gSettings.Deko3d.FenceBeforePresent", 0) != 0;
         const bool wideStaging = cvars->GetInteger("gSettings.Deko3d.WideStaging", 0) != 0;
         stagingPrefixEnabled = wideStaging && cvars->GetInteger("gSettings.Deko3d.SubmitStagingPrefix", 0) != 0;
@@ -756,7 +756,8 @@ struct GfxRenderingAPIDeko3d::Impl {
     static void AddCmdMem(void* userData, DkCmdBuf cb, size_t minReqSize) {
         auto* self = static_cast<Impl*>(userData);
         FrameSlot* s = self->cur;
-        const uint32_t need = AlignUp(std::max<uint32_t>(kCmdMemExtraChunk, (uint32_t)minReqSize), DK_MEMBLOCK_ALIGNMENT);
+        const uint32_t need =
+            AlignUp(std::max<uint32_t>(kCmdMemExtraChunk, (uint32_t)minReqSize), DK_MEMBLOCK_ALIGNMENT);
         const size_t index = s->extraCmdUsed++;
         if (index == s->extraCmdMem.size() || s->extraCmdMem[index].size < need) {
             DkMemBlockMaker maker;
@@ -778,8 +779,8 @@ struct GfxRenderingAPIDeko3d::Impl {
         if (dkQueueIsInErrorState(queue)) {
             SPDLOG_CRITICAL("deko3d: queue in error state before {}", where);
             spdlog::default_logger()->flush();
-            Ship::Switch::PrintErrorMessageToScreen("\x1b[2;2Hdeko3d: GPU fault (queue in error state)\x1b[4;2Hbefore %s",
-                                                    where);
+            Ship::Switch::PrintErrorMessageToScreen(
+                "\x1b[2;2Hdeko3d: GPU fault (queue in error state)\x1b[4;2Hbefore %s", where);
         }
     }
 
@@ -911,7 +912,9 @@ struct GfxRenderingAPIDeko3d::Impl {
         if (uboDiagFrames > 0 && slotFsUboCpu[slotIdx] != nullptr) {
             // What the GPU left in the fragment UBO after the frame two ago (push constants included)
             const int32_t* u = reinterpret_cast<const int32_t*>(slotFsUboCpu[slotIdx]);
-            fprintf(stderr, "[dkdiag] fsUbo after frame: frame %d noise %f prim %f size %d %d %d %d filt %d %d | cpu-side size %d %d\n",
+            fprintf(stderr,
+                    "[dkdiag] fsUbo after frame: frame %d noise %f prim %f size %d %d %d %d filt %d %d | cpu-side size "
+                    "%d %d\n",
                     u[0], *(const float*)&u[1], *(const float*)&u[2], u[4], u[5], u[6], u[7], u[8], u[9],
                     fsParams.texSize[0], fsParams.texSize[1]);
             uboDiagFrames--;
@@ -1832,8 +1835,7 @@ struct GfxRenderingAPIDeko3d::Impl {
             if (depthTest || depthMask) {
                 ds.depthTestEnable = 1;
                 ds.depthWriteEnable = depthMask ? 1 : 0;
-                ds.depthCompareOp =
-                    depthTest ? (decal ? DkCompareOp_Lequal : DkCompareOp_Less) : DkCompareOp_Always;
+                ds.depthCompareOp = depthTest ? (decal ? DkCompareOp_Lequal : DkCompareOp_Less) : DkCompareOp_Always;
             } else {
                 ds.depthTestEnable = 0;
                 ds.depthWriteEnable = 0;
@@ -1927,8 +1929,8 @@ struct GfxRenderingAPIDeko3d::Impl {
         imguiProg.valid =
             !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, imguiProg.vs) && LoadDksh(fsBin, imguiProg.fs);
         imguiProg.numAttribs = 3;
-        imguiProg.attribs[0] = DkVtxAttribState{ 0, 0, offsetof(ImDrawVert, pos), DkVtxAttribSize_2x32,
-                                                 DkVtxAttribType_Float, 0 };
+        imguiProg.attribs[0] =
+            DkVtxAttribState{ 0, 0, offsetof(ImDrawVert, pos), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0 };
         imguiProg.attribs[1] =
             DkVtxAttribState{ 0, 0, offsetof(ImDrawVert, uv), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0 };
         imguiProg.attribs[2] =
@@ -2228,9 +2230,9 @@ int GfxRenderingAPIDeko3d::CreateFramebuffer() {
     return mImpl->CreateFramebuffer();
 }
 
-void GfxRenderingAPIDeko3d::UpdateFramebufferParameters(int fb_id, uint32_t width, uint32_t height,
-                                                        uint32_t msaa_level, bool opengl_invertY, bool render_target,
-                                                        bool has_depth_buffer, bool can_extract_depth) {
+void GfxRenderingAPIDeko3d::UpdateFramebufferParameters(int fb_id, uint32_t width, uint32_t height, uint32_t msaa_level,
+                                                        bool opengl_invertY, bool render_target, bool has_depth_buffer,
+                                                        bool can_extract_depth) {
     // MSAA is not implemented: framebuffers are single-sampled and "resolves" are copies
     mImpl->UpdateFramebufferParameters(fb_id, width, height, opengl_invertY, has_depth_buffer);
 }

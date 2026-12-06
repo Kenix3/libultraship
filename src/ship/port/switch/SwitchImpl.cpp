@@ -220,8 +220,7 @@ void Ship::Switch::ApplyOverclock() {
     }
 
     const Result rc = WriteCpuClock(hz);
-    SPDLOG_INFO("Switch perf mode {} -> {} MHz (rc 0x{:x}, clkrst {})", perfMode, hz / 1000000, rc,
-                sClkrstInitialized);
+    SPDLOG_INFO("Switch perf mode {} -> {} MHz (rc 0x{:x}, clkrst {})", perfMode, hz / 1000000, rc, sClkrstInitialized);
     if (R_SUCCEEDED(rc)) {
         sPinnedHz = hz;
         SetClockState(ClockState::Pinned);

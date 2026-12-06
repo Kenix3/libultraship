@@ -292,7 +292,8 @@ void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
     switch (mImpl.Backend) {
 #ifdef __SWITCH__
         case WindowBackend::FAST3D_SDL_DEKO3D:
-            static_cast<GfxRenderingAPIDeko3d*>(mInterpreter.lock()->GetCurrentRenderingAPI())->ImGuiRenderDrawData(data);
+            static_cast<GfxRenderingAPIDeko3d*>(mInterpreter.lock()->GetCurrentRenderingAPI())
+                ->ImGuiRenderDrawData(data);
             break;
 #endif
 #ifdef ENABLE_OPENGL
