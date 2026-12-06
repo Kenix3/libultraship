@@ -397,3 +397,23 @@ TEST(MetaAliasResolution, AltDirectoryUnloadEvictsAliasedResource) {
 
     EXPECT_EQ(h.manager->GetCachedResource(altBase), nullptr);
 }
+
+TEST(ResourceManager, SynchronousCacheHitPreservesAlternateAndSignedLookup) {
+    const auto altBase = Ship::IResource::gAltAssetPrefix + kBase;
+    const auto signedBase = "__OTR__" + kBase;
+    MetaAliasHarness h;
+    h.Mount("vanilla", { { kBase, HeaderedBlob("vanilla") } });
+    h.Mount("mod", { { altBase, HeaderedBlob("alternate") } });
+    h.manager->SetAltAssetsEnabled(true);
+
+    const auto alternate = h.manager->LoadResource(signedBase);
+    ASSERT_EQ(MetaAliasHarness::PayloadOf(alternate), "alternate");
+    EXPECT_EQ(h.manager->LoadResource(kBase), alternate);
+    EXPECT_EQ(h.manager->LoadResource(signedBase), alternate);
+    EXPECT_EQ(h.manager->LoadResourceAsync(kBase).get(), alternate);
+
+    const auto exact = h.manager->LoadResource(kBase, true);
+    ASSERT_EQ(MetaAliasHarness::PayloadOf(exact), "vanilla");
+    EXPECT_EQ(h.manager->LoadResource(kBase, true), exact);
+    EXPECT_EQ(h.manager->LoadResource("missing.bin"), nullptr);
+}

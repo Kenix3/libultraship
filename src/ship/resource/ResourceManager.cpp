@@ -278,6 +278,12 @@ ResourceManager::LoadResourceAsync(const ResourceIdentifier& identifier, bool lo
         return promise->get_future().share();
     }
 
+    return QueueResourceLoad(identifier, loadExact, priority, initData);
+}
+
+std::shared_future<std::shared_ptr<IResource>>
+ResourceManager::QueueResourceLoad(const ResourceIdentifier& identifier, bool loadExact, BS::priority_t priority,
+                                   std::shared_ptr<ResourceInitData> initData) {
     return GetThreadPool()->Get()->submit_task(
         [this, identifier, loadExact, initData]() -> std::shared_ptr<IResource> {
             return LoadResourceProcess(identifier, loadExact, initData);
@@ -293,7 +299,16 @@ ResourceManager::LoadResourceAsync(const std::string& filePath, bool loadExact, 
 
 std::shared_ptr<IResource> ResourceManager::LoadResource(const ResourceIdentifier& identifier, bool loadExact,
                                                          std::shared_ptr<ResourceInitData> initData) {
-    auto resource = LoadResourceAsync(identifier, loadExact, BS::pr::highest, initData).get();
+    std::shared_ptr<IResource> resource;
+    if (identifier.IsPath() && OtrSignatureCheck(identifier.GetPath().c_str())) {
+        resource = LoadResourceAsync(identifier, loadExact, BS::pr::highest, initData).get();
+    } else {
+        // A synchronous caller can return a warm resource without making a ready future.
+        if (auto cached = GetCachedResource(identifier, loadExact)) {
+            return cached;
+        }
+        resource = QueueResourceLoad(identifier, loadExact, BS::pr::highest, initData).get();
+    }
     if (resource == nullptr) {
         if (identifier.IsPath()) {
             SPDLOG_TRACE("Failed to load resource file at path {}", identifier.GetPath());
