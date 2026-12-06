@@ -713,6 +713,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     // pipeline-ish state
     bool depthTest = false, depthMask = false, decal = false, useAlpha = false;
     int8_t boundDepthState = -1, boundDecal = -1, boundBlend = -1;
+    float boundSlopeBias = 0.0f;
     float primDepth = 0.0f;
     int vpX = 0, vpY = 0, vpW = 0, vpH = 0;
     int scX = 0, scY = 0, scW = 0, scH = 0;
@@ -1264,20 +1265,22 @@ struct GfxRenderingAPIDeko3d::Impl {
         RequestBarrier();
     }
 
-    // Before overwriting a texture slot's descriptor or image: if a draw since the last barrier
-    // sampled it, those draws must finish first.
-    void GuardTextureWrite(TextureDk& t) {
-        if (t.lastUseSerial != barrierEpoch) {
+    // Protect the descriptor and image before overwriting them. Epochs
+    // describe recorded GPU ordering, not completion on the CPU.
+    void GuardTextureWrite(TextureDk& texture) {
+        if (!Recording()) {
+            // A new descriptor has no queued readers. An existing descriptor
+            // can still be sampled by submitted Fast3D or ImGui work, even
+            // when a later barrier has already advanced the recording epoch.
+            if (texture.hasImage) {
+                dkQueueWaitIdle(queue);
+                ++barrierEpoch;
+            }
             return;
         }
-        if (Recording()) {
+        if (texture.lastUseSerial == barrierEpoch) {
             RequestBarrier();
             EmitPendingBarrier();
-        } else {
-            // Between frames the draws that sampled it are in the frame just submitted, and a
-            // barrier cannot be recorded: wait for the GPU instead (rare: a framebuffer resize).
-            dkQueueWaitIdle(queue);
-            barrierEpoch++;
         }
     }
 
@@ -1967,29 +1970,33 @@ struct GfxRenderingAPIDeko3d::Impl {
             dkCmdBufBindDepthStencilState(cmdbuf, &ds);
             boundDepthState = depthState;
         }
-        if ((int8_t)decal != boundDecal) {
+        float slopeBias = 0.0f;
+        if (decal) {
+            switch (cvars->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
+                case 1:
+                    slopeBias = -static_cast<float>(fb.height) / 120.0f;
+                    break;
+                case 2:
+                    slopeBias = -static_cast<float>(fb.height) / 100.0f;
+                    break;
+                default:
+                    slopeBias = -2.0f;
+                    break;
+            }
+        }
+        if (static_cast<int8_t>(decal) != boundDecal || slopeBias != boundSlopeBias) {
             DkRasterizerState rs;
             dkRasterizerStateDefaults(&rs);
             rs.depthClampEnable = 1;
             rs.cullMode = DkFace_None;
             if (decal) {
-                float ssdb = -2.0f;
-                switch (cvars->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
-                    case 1:
-                        ssdb = -1.0f * (float)fb.height / 120.0f;
-                        break;
-                    case 2:
-                        ssdb = -1.0f * (float)fb.height / 100.0f;
-                        break;
-                    default:
-                        break;
-                }
                 rs.depthBiasEnableMask = DkPolygonFlag_Fill;
-                // glPolygonOffset(ssdb, -2); Mesa's nvc0 doubles the units for the hardware
-                dkCmdBufSetDepthBias(cmdbuf, -2.0f * 2.0f, 0.0f, ssdb);
+                // glPolygonOffset(slopeBias, -2); Mesa's nvc0 doubles the units for the hardware
+                dkCmdBufSetDepthBias(cmdbuf, -4.0f, 0.0f, slopeBias);
             }
             dkCmdBufBindRasterizerState(cmdbuf, &rs);
             boundDecal = decal;
+            boundSlopeBias = slopeBias;
         }
         if ((int8_t)useAlpha != boundBlend) {
             DkColorState cs;
