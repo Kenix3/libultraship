@@ -1056,6 +1056,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         if (list) {
             stagingPrefixSubmitted = true;
             dkQueueSubmitCommands(queue, list);
+            SPDLOG_DEBUG("deko3d: submitted staging prefix at {} bytes", end);
             dkQueueFlush(queue);
         }
     }
