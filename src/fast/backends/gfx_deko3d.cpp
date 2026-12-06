@@ -284,6 +284,10 @@ constexpr uint32_t kDkshMagic = 0x48534B44;
 constexpr uint32_t kDkshProgramSize = 64;
 constexpr uint32_t kDkshMaxCodeSize = kCodeHeapSize - DK_SHADER_CODE_UNUSABLE_SIZE;
 constexpr uint32_t kDkshMaxFileSize = kDkshMaxCodeSize + DK_SHADER_CODE_ALIGNMENT;
+// The two fixed ImGui programs survive explicit Fast3D cache clears.
+constexpr uint32_t kImGuiShaderCodeReserve = 64 * 1024;
+constexpr uint32_t kFast3dShaderCodeLimit = kDkshMaxCodeSize - kImGuiShaderCodeReserve;
+static_assert(kFast3dShaderCodeLimit % DK_SHADER_CODE_ALIGNMENT == 0);
 static_assert(sizeof(DkshHeader) == 24 && sizeof(DkshProgramPrefix) == 20);
 
 std::optional<DkshHeader> ParseDksh(std::span<const uint8_t> data, uam::Stage stage) {
@@ -733,6 +737,7 @@ struct GfxRenderingAPIDeko3d::Impl {
 
     // ImGui
     ImGuiState imguiState = ImGuiState::Uninitialized;
+    uint32_t imguiCodeOffset = kFast3dShaderCodeLimit;
     ShaderProgramDk imguiProg;
     uint32_t imguiFontTex = 0;
 
@@ -1766,18 +1771,18 @@ struct GfxRenderingAPIDeko3d::Impl {
         return processor.process();
     }
 
-    bool LoadDksh(const std::vector<uint8_t>& dksh, uam::Stage stage, DkShader& out) {
+    bool LoadDksh(const std::vector<uint8_t>& dksh, uam::Stage stage, DkShader& out, uint32_t& cursor, uint32_t limit) {
         const auto header = ParseDksh(dksh, stage);
         if (!header) {
             SPDLOG_ERROR("deko3d: bad DKSH");
             return false;
         }
-        const uint32_t off = AlignUp(codeHeap.offset, DK_SHADER_CODE_ALIGNMENT);
-        if (off > kDkshMaxCodeSize || header->codeSize > kDkshMaxCodeSize - off) {
+        const uint32_t off = AlignUp(cursor, DK_SHADER_CODE_ALIGNMENT);
+        if (off > limit || header->codeSize > limit - off) {
             SPDLOG_CRITICAL("deko3d: shader code heap full");
             return false;
         }
-        codeHeap.offset = off + header->codeSize;
+        cursor = off + header->codeSize;
         memcpy(codeHeap.cpu + off, dksh.data() + header->controlSize, header->codeSize);
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, codeHeap.block, off);
@@ -1865,8 +1870,9 @@ struct GfxRenderingAPIDeko3d::Impl {
         const auto vsBin = compiler.Get(uam::Stage::Vertex, vsSrc);
         const auto fsBin = compiler.Get(uam::Stage::Fragment, fsSrc);
         DKTRACE("dksh vs %zu fs %zu", vsBin.size(), fsBin.size());
-        prg.valid = !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, uam::Stage::Vertex, prg.vs) &&
-                    LoadDksh(fsBin, uam::Stage::Fragment, prg.fs);
+        prg.valid = !vsBin.empty() && !fsBin.empty() &&
+                    LoadDksh(vsBin, uam::Stage::Vertex, prg.vs, codeHeap.offset, kFast3dShaderCodeLimit) &&
+                    LoadDksh(fsBin, uam::Stage::Fragment, prg.fs, codeHeap.offset, kFast3dShaderCodeLimit);
         DKTRACE("program valid %d", prg.valid ? 1 : 0);
         if (!prg.valid) {
             SPDLOG_ERROR("deko3d: shader {:016x}/{:016x} unavailable; its draws are skipped", id0, id1);
@@ -2057,8 +2063,9 @@ struct GfxRenderingAPIDeko3d::Impl {
         DKTRACE("ImGuiSetup");
         auto vsBin = compiler.Get(uam::Stage::Vertex, kImGuiVs);
         auto fsBin = compiler.Get(uam::Stage::Fragment, kImGuiFs);
-        imguiProg.valid = !vsBin.empty() && !fsBin.empty() && LoadDksh(vsBin, uam::Stage::Vertex, imguiProg.vs) &&
-                          LoadDksh(fsBin, uam::Stage::Fragment, imguiProg.fs);
+        imguiProg.valid = !vsBin.empty() && !fsBin.empty() &&
+                          LoadDksh(vsBin, uam::Stage::Vertex, imguiProg.vs, imguiCodeOffset, kDkshMaxCodeSize) &&
+                          LoadDksh(fsBin, uam::Stage::Fragment, imguiProg.fs, imguiCodeOffset, kDkshMaxCodeSize);
         imguiProg.numAttribs = 3;
         imguiProg.attribs[0] =
             DkVtxAttribState{ 0, 0, offsetof(ImDrawVert, pos), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0 };
@@ -2280,8 +2287,21 @@ void GfxRenderingAPIDeko3d::LoadShader(ShaderProgram* newPrg) {
 }
 
 void GfxRenderingAPIDeko3d::ClearShaderCache() {
-    // Programs stay valid (their code is in the code heap); the interpreter re-requests shaders
-    // after this, e.g. when the filtering mode changes, and gets the same objects back.
+    auto& renderer = *mImpl;
+    if (renderer.codeHeap.offset != 0) {
+        // The interpreter has flushed its old batch. Retire both submitted and
+        // still-recording draws before reusing their executable memory.
+        if (renderer.Recording()) {
+            renderer.FlushAndWait();
+        } else {
+            dkQueueWaitIdle(renderer.queue);
+        }
+        renderer.codeHeap.offset = 0;
+    }
+    renderer.curProg = nullptr;
+    renderer.boundProg = nullptr;
+    renderer.shadersDirty = true;
+    renderer.programs.clear();
 }
 
 ShaderProgram* GfxRenderingAPIDeko3d::CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) {
@@ -2459,7 +2479,14 @@ FilteringMode GfxRenderingAPIDeko3d::GetTextureFilter() {
 }
 
 void GfxRenderingAPIDeko3d::SetSrgbMode() {
-    mImpl->srgbMode = true;
+    if (!mImpl->srgbMode) {
+        mImpl->srgbMode = true;
+        ClearShaderCache();
+    }
+}
+
+bool GfxRenderingAPIDeko3d::IsSrgbModeEnabled() const {
+    return mImpl->srgbMode;
 }
 
 ImTextureID GfxRenderingAPIDeko3d::GetTextureById(int id) {
