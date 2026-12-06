@@ -812,20 +812,14 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
         }
     }
 
-#ifdef __SWITCH__
-    {
-        Ship::SwitchProfScope profScope(Ship::PROF_SWAP);
-        SyncFramerateWithTime();
-        // deko3d queues its present in GfxRenderingAPIDeko3d::EndFrame (and applies vsync itself)
-        if (!mUseDeko3d) {
-            SDL_GL_SwapWindow(mWnd);
-        }
-    }
-    Ship::SwitchProf::FrameEnd();
-#else
     SyncFramerateWithTime();
-    SDL_GL_SwapWindow(mWnd);
+#ifdef __SWITCH__
+    // The deko3d renderer presents and applies its own vsync.
+    if (mUseDeko3d) {
+        return;
+    }
 #endif
+    SDL_GL_SwapWindow(mWnd);
 }
 
 void GfxWindowBackendSDL2::SwapBuffersEnd() {

@@ -289,9 +289,6 @@ void Fast3dGui::RefreshImGuiGamepads() {
 }
 
 void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
-#ifdef __SWITCH__
-    Ship::SwitchProfScope profScope(Ship::PROF_IMGUI);
-#endif
     switch (mImpl.Backend) {
 #ifdef __SWITCH__
         case WindowBackend::FAST3D_SDL_DEKO3D:

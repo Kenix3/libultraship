@@ -26,17 +26,6 @@
 #include "ship/resource/factory/ShaderFactory.h"
 #include "fast/interpreter.h"
 #include "ship/config/ConsoleVariable.h"
-#ifdef __SWITCH__
-#include "ship/port/switch/SwitchImpl.h"
-#endif
-
-
-#ifdef __SWITCH__
-#define SWITCH_PROF_GL(slot) Ship::SwitchProfScope switchProfScope(Ship::slot)
-#else
-#define SWITCH_PROF_GL(slot)
-#endif
-
 namespace Fast {
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
     GLint max_texture_size;
@@ -87,7 +76,6 @@ void GfxRenderingAPIOGL::SetPerDrawUniforms() {
 }
 
 void GfxRenderingAPIOGL::UnloadShader(ShaderProgram* old_prg) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     if (old_prg != nullptr && old_prg == mLastLoadedShader) {
         for (unsigned int i = 0; i < old_prg->numAttribs; i++) {
             if (old_prg->attribLocations[i] >= 0) {
@@ -99,7 +87,6 @@ void GfxRenderingAPIOGL::UnloadShader(ShaderProgram* old_prg) {
 }
 
 void GfxRenderingAPIOGL::LoadShader(ShaderProgram* new_prg) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     // if (!new_prg) return;
     mCurrentShaderProgram = new_prg;
     if (new_prg != mLastLoadedShader) {
@@ -416,9 +403,6 @@ void GfxRenderingAPIOGL::ClearShaderCache() {
 }
 
 ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, uint64_t shader_id1) {
-#ifdef __SWITCH__
-    Ship::SwitchProfScope profScope(Ship::PROF_SHADER);
-#endif
     CCFeatures cc_features;
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
     const auto fs_buf = BuildFsShader(cc_features);
@@ -566,7 +550,6 @@ void GfxRenderingAPIOGL::ShaderGetInfo(struct ShaderProgram* prg, uint8_t* numIn
 }
 
 GLuint GfxRenderingAPIOGL::NewTexture() {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     GLuint ret;
     glGenTextures(1, &ret);
     textures.resize(std::max(textures.size(), (size_t)ret + 1));
@@ -574,12 +557,10 @@ GLuint GfxRenderingAPIOGL::NewTexture() {
 }
 
 void GfxRenderingAPIOGL::DeleteTexture(uint32_t texID) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     glDeleteTextures(1, &texID);
 }
 
 void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     if (mLastActiveTexture != tile) {
         mLastActiveTexture = tile;
         glActiveTexture(GL_TEXTURE0 + tile);
@@ -593,7 +574,6 @@ void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
 }
 
 void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height) {
-    SWITCH_PROF_GL(PROF_GL_TEX);
     if (width == 0 || height == 0) {
         return;
     }
@@ -621,7 +601,6 @@ static uint32_t gfx_cm_to_opengl(uint32_t val) {
 }
 
 void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     if (mLastActiveTexture != tile) {
         mLastActiveTexture = tile;
         glActiveTexture(GL_TEXTURE0 + tile);
@@ -651,17 +630,14 @@ void GfxRenderingAPIOGL::SetZmodeDecal(bool zmode_decal) {
 }
 
 void GfxRenderingAPIOGL::SetViewport(int x, int y, int width, int height) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     glViewport(x, y, width, height);
 }
 
 void GfxRenderingAPIOGL::SetScissor(int x, int y, int width, int height) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     glScissor(x, y, width, height);
 }
 
 void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     int8_t val = use_alpha ? 1 : 0;
     if (mLastBlendEnabled != val) {
         mLastBlendEnabled = val;
@@ -674,7 +650,6 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
 }
 
 void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
-    SWITCH_PROF_GL(PROF_GL_DRAW);
     if (mCurrentDepthTest != mLastDepthTest || mCurrentDepthMask != mLastDepthMask) {
         mLastDepthTest = mCurrentDepthTest;
         mLastDepthMask = mCurrentDepthMask;
@@ -773,17 +748,14 @@ void GfxRenderingAPIOGL::OnResize() {
 }
 
 void GfxRenderingAPIOGL::StartFrame() {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     mFrameCount++;
 }
 
 void GfxRenderingAPIOGL::EndFrame() {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     glFlush();
 }
 
 void GfxRenderingAPIOGL::FinishRender() {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
 }
 
 int GfxRenderingAPIOGL::CreateFramebuffer() {
@@ -821,7 +793,6 @@ int GfxRenderingAPIOGL::CreateFramebuffer() {
 void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width, uint32_t height, uint32_t msaa_level,
                                                      bool opengl_invertY, bool render_target, bool has_depth_buffer,
                                                      bool can_extract_depth) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     FramebufferOGL& fb = mFrameBuffers[fb_id];
 
     width = std::max(width, 1U);
@@ -871,7 +842,6 @@ void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width, 
 }
 
 void GfxRenderingAPIOGL::StartDrawToFramebuffer(int fb_id, float noise_scale) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     FramebufferOGL& fb = mFrameBuffers[fb_id];
 
     if (noise_scale != 0.0f) {
@@ -882,7 +852,6 @@ void GfxRenderingAPIOGL::StartDrawToFramebuffer(int fb_id, float noise_scale) {
 }
 
 void GfxRenderingAPIOGL::ClearFramebuffer(bool color, bool depth) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     if (mLastScissorEnabled != 0) {
         mLastScissorEnabled = 0;
         glDisable(GL_SCISSOR_TEST);
@@ -898,7 +867,6 @@ void GfxRenderingAPIOGL::ClearFramebuffer(bool color, bool depth) {
 }
 
 void GfxRenderingAPIOGL::ClearDepthRegion(int x, int y, int w, int h) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     // Save current scissor state so callers don't need to manually invalidate.
     GLint prevScissor[4];
     GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
@@ -918,7 +886,6 @@ void GfxRenderingAPIOGL::ClearDepthRegion(int x, int y, int w, int h) {
 }
 
 void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_source) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     FramebufferOGL& fb_dst = mFrameBuffers[fb_id_target];
     FramebufferOGL& fb_src = mFrameBuffers[fb_id_source];
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_dst.fbo);
@@ -945,7 +912,6 @@ void* GfxRenderingAPIOGL::GetFramebufferTextureId(int fb_id) {
 }
 
 void GfxRenderingAPIOGL::SelectTextureFb(int fb_id) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     // glDisable(GL_DEPTH_TEST);
     int tile = 0;
     GLuint texId = mFrameBuffers[fb_id].clrbuf;
@@ -960,7 +926,6 @@ void GfxRenderingAPIOGL::SelectTextureFb(int fb_id) {
 
 void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0, int srcY0, int srcX1, int srcY1,
                                          int dstX0, int dstY0, int dstX1, int dstY1) {
-    SWITCH_PROF_GL(PROF_GL_OTHER);
     if (fb_dst_id >= (int)mFrameBuffers.size() || fb_src_id >= (int)mFrameBuffers.size()) {
         return;
     }
@@ -1032,7 +997,6 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
 }
 
 void GfxRenderingAPIOGL::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_t height, uint16_t* rgba16_buf) {
-    SWITCH_PROF_GL(PROF_GL_READBACK);
     if (fb_id >= (int)mFrameBuffers.size()) {
         return;
     }
@@ -1059,7 +1023,6 @@ void GfxRenderingAPIOGL::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_
 
 std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
 GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) {
-    SWITCH_PROF_GL(PROF_GL_READBACK);
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
 
     FramebufferOGL& fb = mFrameBuffers[fb_id];

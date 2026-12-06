@@ -46,7 +46,6 @@ prism::ContextTypes* append_formula(prism::ContextTypes* _, prism::ContextTypes*
 const char* gfx_get_shader(int16_t id);
 } // namespace Fast
 
-#define SWITCH_PROF_DK(slot) Ship::SwitchProfScope switchProfScope(Ship::slot)
 // Bring-up trace: straight to stderr (nxlink), only for the first frames
 static int gDkTraceFrames = 0; // set > 0 to trace the first frames
 #define DKTRACE(...)                                  \
@@ -103,7 +102,6 @@ struct HashPairU64 {
 
 void DkDebugCallback(void* userData, const char* context, DkResult result, const char* message) {
     // Release libdeko3d aborts on errors before calling us; the debug library calls us first.
-    // stderr goes straight to the nxlink host (unbuffered), unlike the async logger
     fprintf(stderr, "[deko3d] %s (result %d): %s\n", context ? context : "?", (int)result, message ? message : "");
     SPDLOG_CRITICAL("deko3d: {} (result {}): {}", context ? context : "?", (int)result, message ? message : "");
     spdlog::default_logger()->flush();
@@ -964,25 +962,6 @@ struct GfxRenderingAPIDeko3d::Impl {
         if (!Recording()) {
             return;
         }
-        // Debug screenshots over nxlink: every 15 s while the host log is connected, only when
-        // turned on with the gDeveloperTools.NetScreenshots CVar (it costs a GPU sync per shot)
-        static uint64_t lastShot = 0;
-        const uint64_t now = armGetSystemTick();
-        const bool shoot = Ship::SwitchProf::Enabled() && armTicksToNs(now - lastShot) > 15000000000ULL &&
-                           Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(
-                               "gDeveloperTools.NetScreenshots", 0) != 0 &&
-                           (uint64_t)swapWidth * swapHeight * 4 <= kReadbackSize;
-        if (shoot) {
-            lastShot = now;
-            dkCmdBufBarrier(cmdbuf, DkBarrier_Full, DkInvalidateFlags_L2Cache);
-            DkImageView v;
-            dkImageViewDefaults(&v, &fbs[0].color);
-            DkImageRect r = { 0, 0, 0, swapWidth, swapHeight, 1 };
-            DkCopyBuf dst = { readback.gpu, 0, 0 };
-            dkMemBlockFlushCpuCache(readback.block, 0, swapWidth * swapHeight * 4);
-            dkCmdBufCopyImageToBuffer(cmdbuf, &v, &r, &dst, 0);
-        }
-
         CheckQueue("submit");
         DKTRACE("submit + present");
         DkCmdList list = dkCmdBufFinishList(cmdbuf);
@@ -996,11 +975,6 @@ struct GfxRenderingAPIDeko3d::Impl {
             dkQueueSignalFence(queue, &cur->fence, true);
         }
         dkQueueFlush(queue);
-        if (shoot) {
-            dkQueueWaitIdle(queue);
-            dkMemBlockFlushCpuCache(readback.block, 0, swapWidth * swapHeight * 4);
-            SendScreenshot(readback.cpu, swapWidth, swapHeight);
-        }
         cur->submitted = true;
         phase = FramePhase::Idle;
         DKTRACE("frame %u done", frameIndex);
@@ -1008,37 +982,6 @@ struct GfxRenderingAPIDeko3d::Impl {
             gDkTraceFrames--;
         }
         frameIndex++;
-    }
-
-    // Half-size RGB, base64, framed by marker lines; nxlink_screens.py on the PC turns it into PNGs
-    static void SendScreenshot(const uint8_t* rgba, uint32_t w, uint32_t h) {
-        // Full resolution in handheld (1280x720); halved when docked (1920x1080)
-        const uint32_t div = w > 1280 ? 2 : 1;
-        const uint32_t ow = w / div, oh = h / div;
-        std::vector<uint8_t> rgb(ow * oh * 3);
-        for (uint32_t y = 0; y < oh; y++) {
-            for (uint32_t x = 0; x < ow; x++) {
-                const uint8_t* a = rgba + ((y * div) * w + x * div) * 4;
-                for (int c = 0; c < 3; c++) {
-                    rgb[(y * ow + x) * 3 + c] = a[c];
-                }
-            }
-        }
-        static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        std::string out;
-        out.reserve(rgb.size() * 4 / 3 + 128);
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "\n[screenshot %u %u]\n", ow, oh);
-        out += hdr;
-        for (size_t i = 0; i + 2 < rgb.size(); i += 3) {
-            uint32_t v = (rgb[i] << 16) | (rgb[i + 1] << 8) | rgb[i + 2];
-            out += tbl[(v >> 18) & 63];
-            out += tbl[(v >> 12) & 63];
-            out += tbl[(v >> 6) & 63];
-            out += tbl[v & 63];
-        }
-        out += "\n[/screenshot]\n";
-        Ship::SwitchProf::NetLogWriteRaw(out.data(), out.size());
     }
 
     // Submits what was recorded, waits for the GPU and starts a new command list on the same
@@ -1218,7 +1161,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void UploadTexture(const uint8_t* rgba, uint32_t w, uint32_t h) {
-        SWITCH_PROF_DK(PROF_GL_TEX);
         if (w == 0 || h == 0) {
             return;
         }
@@ -1320,7 +1262,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void UpdateFramebufferParameters(int id, uint32_t w, uint32_t h, bool invertY, bool hasDepth) {
-        SWITCH_PROF_DK(PROF_GL_OTHER);
         w = std::max(w, 1u);
         h = std::max(h, 1u);
         if (id == 0) {
@@ -1397,7 +1338,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void StartDrawToFramebuffer(int id, float noise) {
-        SWITCH_PROF_DK(PROF_GL_OTHER);
         if (noise != 0.0f) {
             noiseScale = 1.0f / noise;
             if (fsParams.noiseScale != noiseScale) {
@@ -1429,7 +1369,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void ClearFramebuffer(bool color, bool depth) {
-        SWITCH_PROF_DK(PROF_GL_OTHER);
         if (!Recording()) {
             return;
         }
@@ -1446,7 +1385,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void ClearDepthRegion(int x, int y, int w, int h) {
-        SWITCH_PROF_DK(PROF_GL_OTHER);
         const FramebufferDk& fb = fbs[curFb];
         if (!Recording() || !fb.hasDepthImage) {
             return;
@@ -1471,7 +1409,6 @@ struct GfxRenderingAPIDeko3d::Impl {
 
     void CopyFramebuffer(int dstId, int srcId, int srcX0, int srcY0, int srcX1, int srcY1, int dstX0, int dstY0,
                          int dstX1, int dstY1) {
-        SWITCH_PROF_DK(PROF_GL_OTHER);
         if (!Recording() || dstId >= (int)fbs.size() || srcId >= (int)fbs.size()) {
             return;
         }
@@ -1527,7 +1464,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void ReadFramebufferToCPU(int id, uint32_t w, uint32_t h, uint16_t* out) {
-        SWITCH_PROF_DK(PROF_GL_READBACK);
         if (id >= (int)fbs.size() || !fbs[id].hasColor) {
             return;
         }
@@ -1559,7 +1495,6 @@ struct GfxRenderingAPIDeko3d::Impl {
 
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int id, const std::set<std::pair<float, float>>& coords) {
-        SWITCH_PROF_DK(PROF_GL_READBACK);
         std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
         if (id >= (int)fbs.size() || coords.empty()) {
             return res;
@@ -1724,7 +1659,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     ShaderProgramDk* CreateProgram(uint64_t id0, uint64_t id1) {
-        SWITCH_PROF_DK(PROF_SHADER);
         CCFeatures cc;
         gfx_cc_get_features(id0, id1, &cc);
         DKTRACE("CreateProgram %016llx/%016llx", (unsigned long long)id0, (unsigned long long)id1);
@@ -1941,7 +1875,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void DrawTriangles(float* vbo, size_t lenFloats, size_t numTris) {
-        SWITCH_PROF_DK(PROF_GL_DRAW);
         if (!Recording() || !curProg || !curProg->valid || numTris == 0) {
             return;
         }
@@ -2022,7 +1955,6 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void ImGuiRender(ImDrawData* dd) {
-        SWITCH_PROF_DK(PROF_IMGUI);
         if (!Recording()) {
             return;
         }
@@ -2192,7 +2124,6 @@ void GfxRenderingAPIDeko3d::UnloadShader(ShaderProgram* oldPrg) {
 }
 
 void GfxRenderingAPIDeko3d::LoadShader(ShaderProgram* newPrg) {
-    SWITCH_PROF_DK(PROF_GL_OTHER);
     mImpl->curProg = reinterpret_cast<ShaderProgramDk*>(newPrg);
 }
 
@@ -2220,7 +2151,6 @@ void GfxRenderingAPIDeko3d::ShaderGetInfo(ShaderProgram* prg, uint8_t* numInputs
 }
 
 uint32_t GfxRenderingAPIDeko3d::NewTexture() {
-    SWITCH_PROF_DK(PROF_GL_OTHER);
     return mImpl->AllocTexId();
 }
 
@@ -2284,12 +2214,10 @@ void GfxRenderingAPIDeko3d::OnResize() {
 }
 
 void GfxRenderingAPIDeko3d::StartFrame() {
-    SWITCH_PROF_DK(PROF_GL_OTHER);
     mImpl->StartFrame();
 }
 
 void GfxRenderingAPIDeko3d::EndFrame() {
-    SWITCH_PROF_DK(PROF_GL_OTHER);
     mImpl->EndFrame();
 }
 
