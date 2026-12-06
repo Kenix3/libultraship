@@ -450,6 +450,9 @@ class ResourceManager : public Component {
     std::shared_ptr<ThreadPool> mThreadPool;
     std::shared_ptr<Keystore> mKeystore;
 
+    std::shared_future<std::shared_ptr<IResource>> QueueResourceLoad(const ResourceIdentifier& identifier,
+                                                                     bool loadExact, BS::priority_t priority,
+                                                                     std::shared_ptr<ResourceInitData> initData);
     std::shared_ptr<ThreadPool> GetThreadPool();
 };
 } // namespace Ship
