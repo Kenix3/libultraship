@@ -108,6 +108,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI {
     struct Impl;
 
   private:
+    friend class Interpreter;
+    // The interpreter must flush its batch and discard all cached shader program references first.
+    void RetireFast3dShaders();
+
     std::unique_ptr<Impl> mImpl;
 };
 

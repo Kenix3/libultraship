@@ -2429,7 +2429,14 @@ void GfxRenderingAPIDeko3d::LoadShader(ShaderProgram* newPrg) {
 }
 
 void GfxRenderingAPIDeko3d::ClearShaderCache() {
+    // Raw backend calls can occur while the interpreter still holds live program references.
+}
+
+void GfxRenderingAPIDeko3d::RetireFast3dShaders() {
     auto& renderer = *mImpl;
+    if (!renderer.codeHeap.block || !renderer.queue || !renderer.cmdbuf) {
+        return;
+    }
     if (renderer.codeHeap.offset != 0) {
         // The interpreter has flushed its old batch. Retire both submitted and
         // still-recording draws before reusing their executable memory.
