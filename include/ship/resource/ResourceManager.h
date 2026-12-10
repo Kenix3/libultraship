@@ -437,9 +437,40 @@ class ResourceManager : public Component {
     std::shared_ptr<ResourceInitData> ResolveMetaAlias(const ResourceIdentifier& identifier);
 
   private:
-    std::unordered_map<ResourceIdentifier, std::variant<ResourceLoadError, std::shared_ptr<IResource>>,
-                       ResourceIdentifierHash>
-        mResourceCache;
+    using CacheEntry = std::variant<ResourceLoadError, std::shared_ptr<IResource>>;
+    std::unordered_map<ResourceIdentifier, CacheEntry, ResourceIdentifierHash> mResourceCache;
+
+    struct LoadState {
+        size_t active = 0;
+        uint64_t generation = 0;
+    };
+
+    // The record exists only while at least one load can publish this exact key.
+    class PendingLoad {
+      public:
+        PendingLoad(ResourceManager& manager, const ResourceIdentifier& identifier);
+        ~PendingLoad();
+        PendingLoad(const PendingLoad&) = delete;
+        PendingLoad& operator=(const PendingLoad&) = delete;
+
+        const ResourceIdentifier& Identifier() const {
+            return mIdentifier;
+        }
+
+        uint64_t Generation() const {
+            return mGeneration;
+        }
+
+      private:
+        ResourceManager& mManager;
+        // A resource factory may mutate the caller's override metadata.
+        const ResourceIdentifier mIdentifier;
+        uint64_t mGeneration;
+    };
+
+    std::unordered_map<ResourceIdentifier, LoadState, ResourceIdentifierHash> mPendingLoads;
+    void InvalidatePendingLoad(const ResourceIdentifier& identifier);
+    std::shared_ptr<IResource> PublishResource(const PendingLoad& pending, std::shared_ptr<IResource> resource);
     std::shared_ptr<ResourceLoader> mResourceLoader;
     std::shared_ptr<ArchiveManager> mArchiveManager;
     std::mutex mMutex;
