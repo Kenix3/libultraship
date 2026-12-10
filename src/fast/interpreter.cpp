@@ -1986,7 +1986,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     ColorCombiner* comb = LookupOrCreateColorCombiner(key);
 
     uint32_t tm = 0;
-    uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
+    // Two-cycle shader layouts can reserve UVs for a slot the combiner does not resolve.
+    uint32_t tex_width[2] = { 1, 1 };
+    uint32_t tex_height[2] = { 1, 1 };
+    uint32_t tex_width2[2], tex_height2[2];
     uint32_t effective_tile[2];
 
     for (int i = 0; i < 2; i++) {
