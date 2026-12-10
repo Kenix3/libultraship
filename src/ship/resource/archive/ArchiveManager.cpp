@@ -48,12 +48,9 @@ std::shared_ptr<File> ArchiveManager::LoadFile(const std::string& filePath) {
 }
 
 std::shared_ptr<File> ArchiveManager::LoadFile(uint64_t hash) {
-    auto archive = mFileToArchive[hash];
-    if (archive == nullptr) {
-        return nullptr;
-    }
-
-    return archive->LoadFile(hash);
+    const auto it = mFileToArchive.find(hash);
+    auto archive = it == mFileToArchive.end() ? nullptr : it->second;
+    return archive ? archive->LoadFile(hash) : nullptr;
 }
 
 bool ArchiveManager::HasFile(const std::string& filePath) {
@@ -65,7 +62,8 @@ bool ArchiveManager::HasFile(uint64_t hash) {
 }
 
 std::shared_ptr<Archive> ArchiveManager::GetArchiveFromFile(const std::string& filePath) {
-    return mFileToArchive[CRC64(filePath.c_str())];
+    const auto it = mFileToArchive.find(CRC64(filePath.c_str()));
+    return it == mFileToArchive.end() ? nullptr : it->second;
 }
 
 int32_t ArchiveManager::GetFilePriority(const ResourceIdentifier& identifier) {
