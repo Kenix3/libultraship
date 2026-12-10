@@ -2621,13 +2621,6 @@ void* GfxRenderingAPIDeko3d::GetFramebufferTextureId(int fbId) {
     return (void*)(uintptr_t)mImpl->fbs[fbId].texId;
 }
 
-bool GfxRenderingAPIDeko3d::IsFramebufferTextureFlipped(uintptr_t textureId) const {
-    const auto& framebuffers = mImpl->fbs;
-    const auto found = std::find_if(framebuffers.begin(), framebuffers.end(),
-                                    [textureId](const FramebufferDk& fb) { return fb.texId == textureId; });
-    return found != framebuffers.end() && found->invertY;
-}
-
 void GfxRenderingAPIDeko3d::SelectTextureFb(int fbId) {
     SelectTexture(0, mImpl->fbs[fbId].texId);
 }

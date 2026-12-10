@@ -495,17 +495,7 @@ void Fast3dGui::DrawGame() {
     uintptr_t fb = mWindow->GetGfxFrameBuffer();
     if (fb) {
         ImGui::SetCursorPos(pos);
-        ImVec2 uv0(0.0f, 0.0f);
-        ImVec2 uv1(1.0f, 1.0f);
-#ifdef __SWITCH__
-        if (mWindow->GetWindowBackend() == WindowBackend::FAST3D_SDL_DEKO3D) {
-            auto* backend = static_cast<GfxRenderingAPIDeko3d*>(mInterpreter.lock()->GetCurrentRenderingAPI());
-            if (backend->IsFramebufferTextureFlipped(fb)) {
-                std::swap(uv0.y, uv1.y);
-            }
-        }
-#endif
-        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size, uv0, uv1);
+        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
     }
 
     ImGui::End();
