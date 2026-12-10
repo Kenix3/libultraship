@@ -133,6 +133,53 @@ std::shared_ptr<ResourceInitData> ResourceManager::ResolveMetaAlias(const Resour
     return metaInitData;
 }
 
+ResourceManager::PendingLoad::PendingLoad(ResourceManager& manager, const ResourceIdentifier& identifier)
+    : mManager(manager), mIdentifier(identifier) {
+    const std::lock_guard<std::mutex> lock(mManager.mMutex);
+    auto& state = mManager.mPendingLoads[mIdentifier];
+    ++state.active;
+    mGeneration = state.generation;
+}
+
+ResourceManager::PendingLoad::~PendingLoad() {
+    const std::lock_guard<std::mutex> lock(mManager.mMutex);
+    auto state = mManager.mPendingLoads.find(mIdentifier);
+    if (--state->second.active == 0) {
+        mManager.mPendingLoads.erase(state);
+    }
+}
+
+// The caller holds the cache mutex, so invalidation and the cache change are atomic.
+void ResourceManager::InvalidatePendingLoad(const ResourceIdentifier& identifier) {
+    if (auto it = mPendingLoads.find(identifier); it != mPendingLoads.end()) {
+        ++it->second.generation;
+    }
+}
+
+std::shared_ptr<IResource> ResourceManager::PublishResource(const PendingLoad& pending,
+                                                            std::shared_ptr<IResource> resource) {
+    const auto& identifier = pending.Identifier();
+    CacheEntry displaced = ResourceLoadError::NotCached;
+    {
+        const std::lock_guard<std::mutex> lock(mMutex);
+        const auto current = mResourceCache.find(identifier);
+        if (current != mResourceCache.end()) {
+            if (auto winner = GetCachedResource(current->second)) {
+                return winner;
+            }
+        }
+        if (pending.Generation() != mPendingLoads.at(identifier).generation) {
+            return nullptr;
+        }
+
+        // Move the old entry out before replacement. Its destructor may re-enter the cache.
+        auto& entry = mResourceCache[identifier];
+        displaced = std::move(entry);
+        entry = resource ? CacheEntry(resource) : CacheEntry(ResourceLoadError::NotFound);
+    }
+    return resource;
+}
+
 std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceIdentifier& identifier, bool loadExact,
                                                                 std::shared_ptr<ResourceInitData> initData) {
     if (initData != nullptr) {
@@ -188,10 +235,13 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
         }
     }
 
+    const PendingLoad pending(*this, identifier);
+    const auto& key = pending.Identifier();
+
     // A `.meta` beside this path can name a different file to load in its place
     std::shared_ptr<File> file = nullptr;
     if (initData == nullptr) {
-        if (auto metaInitData = ResolveMetaAlias(identifier)) {
+        if (auto metaInitData = ResolveMetaAlias(key)) {
             file = LoadFileProcess(metaInitData->Identifier);
             if (file != nullptr) {
                 initData = metaInitData;
@@ -201,55 +251,31 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
 
     // Get the file from the OTR
     if (file == nullptr) {
-        file = LoadFileProcess(identifier);
+        file = LoadFileProcess(key);
     }
 
     if (file == nullptr) {
-        if (identifier.IsPath()) {
-            SPDLOG_TRACE("Failed to load resource file at path {}", identifier.GetPath());
+        if (key.IsPath()) {
+            SPDLOG_TRACE("Failed to load resource file at path {}", key.GetPath());
         } else {
-            SPDLOG_TRACE("Failed to load resource file at hash {}", identifier.GetPathHash());
+            SPDLOG_TRACE("Failed to load resource file at hash {}", key.GetPathHash());
         }
-        const std::lock_guard<std::mutex> lock(mMutex);
-        mResourceCache[identifier] = ResourceLoadError::NotFound;
-        return nullptr;
+        return PublishResource(pending, nullptr);
     }
 
-    // Transform the raw data into a resource
-    auto resource = GetResourceLoader()->LoadResource(identifier, file, initData);
-
-    // Another thread could have loaded the resource while we were processing, so we want to check before setting to
-    // the cache.
-    cachedResource = GetCachedResource(identifier, true);
-
-    {
-        const std::lock_guard<std::mutex> lock(mMutex);
-
-        if (cachedResource != nullptr) {
-            // If another thread has already loaded this resource, discard the work we already did and return from
-            // cache.
-            resource = cachedResource;
-        }
-
-        // Set the cache to the loaded resource
-        if (resource != nullptr) {
-            mResourceCache[identifier] = resource;
-        } else {
-            mResourceCache[identifier] = ResourceLoadError::NotFound;
-        }
-    }
+    auto resource = PublishResource(pending, GetResourceLoader()->LoadResource(key, file, initData));
 
     if (resource != nullptr) {
-        if (identifier.IsPath()) {
-            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", identifier.GetPath());
+        if (key.IsPath()) {
+            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", key.GetPath());
         } else {
-            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", identifier.GetPathHash());
+            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", key.GetPathHash());
         }
     } else {
-        if (identifier.IsPath()) {
-            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", identifier.GetPath());
+        if (key.IsPath()) {
+            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", key.GetPath());
         } else {
-            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", identifier.GetPathHash());
+            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", key.GetPathHash());
         }
     }
 
@@ -468,18 +494,14 @@ std::shared_ptr<ResourceLoader> ResourceManager::GetResourceLoader() {
 }
 
 size_t ResourceManager::UnloadResource(const ResourceIdentifier& identifier) {
-    // Store a shared pointer here so that erase doesn't destruct the resource.
-    // The resource will attempt to load other resources on the destructor, and this will fail because we already hold
-    // the mutex.
-    std::variant<ResourceLoadError, std::shared_ptr<IResource>> value = nullptr;
-    size_t ret = 0;
-    // We can only erase the resource if we have any resources for that owner.
-    if (mResourceCache.contains(identifier)) {
+    decltype(mResourceCache)::node_type resource;
+    {
         const std::lock_guard<std::mutex> lock(mMutex);
-        mResourceCache.erase(identifier);
+        InvalidatePendingLoad(identifier);
+        resource = mResourceCache.extract(identifier);
     }
-
-    return ret;
+    // A resource destructor can re-enter the resource manager.
+    return resource.empty() ? 0 : 1;
 }
 
 size_t ResourceManager::UnloadResource(const std::string& filePath) {
@@ -487,8 +509,15 @@ size_t ResourceManager::UnloadResource(const std::string& filePath) {
 }
 
 void ResourceManager::CacheExternalResource(const std::string& filePath, std::shared_ptr<IResource> resource) {
-    const std::lock_guard<std::mutex> lock(mMutex);
-    mResourceCache[{ filePath, mDefaultCacheOwner, mDefaultCacheArchive }] = resource;
+    const ResourceIdentifier identifier{ filePath, mDefaultCacheOwner, mDefaultCacheArchive };
+    CacheEntry displaced = ResourceLoadError::NotCached;
+    {
+        const std::lock_guard<std::mutex> lock(mMutex);
+        InvalidatePendingLoad(identifier);
+        auto& entry = mResourceCache[identifier];
+        displaced = std::move(entry);
+        entry = std::move(resource);
+    }
 }
 
 bool ResourceManager::WriteResource(const ResourceIdentifier& identifier, const std::vector<uint8_t>& data,
