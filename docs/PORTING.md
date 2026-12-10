@@ -18,6 +18,7 @@ LUS supports the following platforms and rendering backends:
 | **iOS** | OpenGL, Metal |
 | **Android** | OpenGL ES |
 | **OpenBSD** | OpenGL |
+| **Nintendo Switch** | deko3d |
 
 ---
 
@@ -122,3 +123,41 @@ Understanding the LUS codebase is helpful for debugging and contribution:
 | **`src/ship/`** | Platform-agnostic code: resource/archive management, audio backends (SDL, CoreAudio, WASAPI), controller abstractions, configuration, scripting/DLL loading, security/keystore, and utility functions. |
 | **`src/fast/`** | The Fast3D Renderer. Interprets N64 display lists as commands for modern GPUs. Supports OpenGL, Direct3D 11, and Metal backends. |
 | **`include/`** | Public headers mirroring the `src/` structure. The main entry point is `libultraship/libultraship.h`. |
+
+### Nintendo Switch
+
+Configure the consuming application with devkitPro's Switch toolchain
+(`$DEVKITPRO/cmake/Switch.cmake`). Install devkitA64, libnx, deko3d, switch-sdl2,
+switch-glad, and switch-mesa. Link the application against the `libultraship`
+target so CMake propagates the Switch link dependencies. The port creates its
+own NRO with the SDK's `nx_create_nro` helper.
+
+The deko3d backend uses UAM to compile shaders on demand and caches DKSH in the
+application's `cache/dksh` directory. CMake downloads a SHA-256-pinned copy of
+the shader compiler's donor source. For an offline build, set
+`FETCHCONTENT_SOURCE_DIR_DEKO3D_UAM` to that source archive's extracted root.
+
+The renderer starts with two frame slots and 48 MiB of staging memory per
+slot. Applications can set the following CVars before initializing their
+window. Each setting defaults to `0`.
+
+| CVar under `gSettings.Deko3d` | Effect when enabled |
+| :--- | :--- |
+| `ThreeFrameSlots` | Allocates a third command and upload slot. |
+| `FenceBeforePresent` | Retires frame storage after graphics commands. The swapchain tracks image presentation separately. |
+| `WideStaging` | Allocates 64 MiB of upload space per slot to defer blocking flushes during large upload bursts. |
+| `SubmitStagingPrefix` | With wide staging enabled, submits recorded commands once when an allocation crosses the 48 MiB boundary and still fits. |
+| `PreparedVertexAtlas` | Allocates a separate 16 MiB GPU block for reusable packed vertex packets. |
+
+These options change memory use and queue scheduling. Measure the application's
+own workloads before choosing defaults.
+
+For draws with stable packed geometry, deko3d ports can create an immutable
+handle with `GfxRenderingAPIDeko3d::PrepareVertices` and submit it using
+`DrawPreparedTriangles`. The complete packet must use the current shader's
+vertex format. Optional live prefix and suffix spans draw in order around the
+prepared body with the current rendering state.
+
+When the atlas retains a packet, subsequent draws with the same handle and
+boundaries can reuse the GPU bytes. The draw uses the regular upload ring
+when the atlas is disabled or cannot retain the packet.
