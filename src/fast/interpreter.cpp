@@ -492,6 +492,13 @@ void Interpreter::TextureCacheClear() {
 }
 
 void Interpreter::ShaderCacheClear() {
+#ifdef __SWITCH__
+    // Keep the current program and combiner alive until the pending batch is recorded.
+    Flush();
+    mColorCombinerPool.clear();
+    mPrevCombiner = mColorCombinerPool.end();
+    mRenderingState.mShaderProgram = nullptr;
+#endif
     mRapi->ClearShaderCache();
 }
 
@@ -5579,11 +5586,15 @@ extern "C" void gfx_texture_cache_clear() {
 }
 
 extern "C" void gfx_shader_cache_clear() {
-    auto instance = Fast::mInstance.lock().get();
+    auto instance = Fast::mInstance.lock();
+#ifdef __SWITCH__
+    instance->ShaderCacheClear();
+#else
     instance->mColorCombinerPool.clear();
-    instance->mPrevCombiner = Fast::mInstance.lock().get()->mColorCombinerPool.end();
+    instance->mPrevCombiner = instance->mColorCombinerPool.end();
     instance->mRenderingState.mShaderProgram = nullptr;
     instance->mRapi->ClearShaderCache();
+#endif
 }
 
 extern "C" void gfx_register_fb_texture(const void* cpuAddr, int fbId) {

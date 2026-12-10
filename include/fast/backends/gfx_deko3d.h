@@ -92,6 +92,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI {
     void SetTextureFilter(FilteringMode mode) override;
     FilteringMode GetTextureFilter() override;
     void SetSrgbMode() override;
+    bool IsSrgbModeEnabled() const;
     ImTextureID GetTextureById(int id) override;
     void SetCurrentPrimDepth(float depth) override;
 

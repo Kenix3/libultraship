@@ -189,6 +189,15 @@ void Fast3dWindow::SetTextureFilter(FilteringMode filteringMode) {
 }
 
 void Fast3dWindow::EnableSRGBMode() {
+#ifdef __SWITCH__
+    if (GetWindowBackend() == WindowBackend::FAST3D_SDL_DEKO3D) {
+        if (static_cast<GfxRenderingAPIDeko3d*>(mRenderingApi)->IsSrgbModeEnabled()) {
+            return;
+        }
+        // Retire the linear programs and their combiner references before enabling sRGB.
+        mInterpreter->ShaderCacheClear();
+    }
+#endif
     mInterpreter->mRapi->SetSrgbMode();
 }
 
