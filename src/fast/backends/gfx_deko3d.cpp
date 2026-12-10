@@ -73,6 +73,7 @@ constexpr uint32_t kCmdMemSize = 4 * 1024 * 1024;
 constexpr uint32_t kCmdMemExtraChunk = 1 * 1024 * 1024;
 constexpr uint32_t kUploadRingSize = 48 * 1024 * 1024;
 constexpr uint32_t kWideUploadRingSize = 64 * 1024 * 1024;
+constexpr uint32_t kFrameUniformBytes = DK_UNIFORM_BUF_ALIGNMENT * 2;
 constexpr uint32_t kPreparedVertexAtlasSize = 16 * 1024 * 1024;
 constexpr size_t kPreparedVertexAtlasEntries = 512;
 constexpr size_t kPreparedVertexBoundaryLimit = 1024;
@@ -80,6 +81,7 @@ constexpr uint32_t kImageHeapBlockSize = 64 * 1024 * 1024;
 constexpr uint32_t kCodeHeapSize = 32 * 1024 * 1024;
 constexpr uint32_t kReadbackSize = 8 * 1024 * 1024;
 constexpr uint32_t kMaxImageDescriptors = 8192;
+constexpr uint32_t kMaxTextureSize = 16384;
 constexpr uint32_t kNumSamplers = 33; // 2 filters x 4 wrap S x 4 wrap T, + the ImGui sampler
 constexpr uint32_t kImGuiSampler = 32;
 constexpr uint32_t kSwapchainImages = 3;
@@ -1077,7 +1079,7 @@ struct GfxRenderingAPIDeko3d::Impl {
 
         // Uniform buffers for this command list: written whole now, then updated in place with
         // push constants (which keep earlier draws' values intact).
-        uint32_t off = s.upload.Alloc(DK_UNIFORM_BUF_ALIGNMENT * 2, DK_UNIFORM_BUF_ALIGNMENT);
+        uint32_t off = s.upload.Alloc(kFrameUniformBytes, DK_UNIFORM_BUF_ALIGNMENT);
         fsUbo = s.upload.gpu + off;
         fsUboCpu = s.upload.cpu + off;
         slotFsUboCpu[cur - slots] = fsUboCpu;
@@ -1381,25 +1383,24 @@ struct GfxRenderingAPIDeko3d::Impl {
     }
 
     void UploadTexture(const uint8_t* rgba, uint32_t w, uint32_t h) {
-        if (w == 0 || h == 0) {
+        if (w == 0 || h == 0 || w > kMaxTextureSize || h > kMaxTextureSize) {
             return;
         }
+        constexpr uint32_t alignment = 256;
+        const uint32_t stride = w * 4;
+        const uint32_t imageBytes = stride * h;
         const uint32_t id = curTexIds[curTile];
         if (id == 0 || id >= textures.size()) {
             return;
         }
         if (!Recording()) {
-            pendingUploads.push_back({ id, w, h, std::vector<uint8_t>(rgba, rgba + (size_t)w * h * 4) });
+            pendingUploads.push_back({ id, w, h, std::vector<uint8_t>(rgba, rgba + imageBytes) });
             return;
         }
         TextureDk& t = textures[id];
         GuardTextureWrite(t);
 
-        // A new image every time: the old one may still be read by queued GPU work
-        if (t.hasImage) {
-            DeferFree({ t.mem, 0 });
-            t.hasImage = false;
-        }
+        // Copy into a fresh image. Earlier draws may still sample the old one.
         DkImageLayoutMaker lm;
         dkImageLayoutMakerDefaults(&lm, device);
         lm.format = DkImageFormat_RGBA8_Unorm;
@@ -1408,23 +1409,48 @@ struct GfxRenderingAPIDeko3d::Impl {
         ImageTileSizeFix(lm, h);
         DkImageLayout layout;
         dkImageLayoutInitialize(&layout, &lm);
-        t.mem = images.Alloc((uint32_t)dkImageLayoutGetSize(&layout), dkImageLayoutGetAlignment(&layout));
-        dkImageInitialize(&t.image, &layout, images.Mem(t.mem), t.mem.offset);
+        const auto memory =
+            images.Alloc(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout));
+        DkImage image;
+        dkImageInitialize(&image, &layout, images.Mem(memory), memory.offset);
+        DkImageView view;
+        dkImageViewDefaults(&view, &image);
+
+        // Keep ordinary uploads in one copy. For a texture larger than the ring,
+        // fill the remaining whole rows before reusing staging after retirement.
+        // BeginCommands reserves these uniforms again after every retirement.
+        const uint32_t uploadCapacity = cur->upload.size - AlignUp(kFrameUniformBytes, alignment);
+        const bool split = imageBytes > uploadCapacity;
+        for (uint32_t y = 0; y < h;) {
+            uint32_t rows = h - y;
+            if (split) {
+                const auto& upload = cur->upload;
+                const uint32_t available = (upload.size - AlignUp(upload.offset, alignment)) / stride;
+                rows = std::min(rows, available != 0 ? available : uploadCapacity / stride);
+            }
+
+            uint8_t* cpu;
+            DkGpuAddr gpu;
+            const uint32_t bytes = rows * stride;
+            if (UploadAlloc(bytes, alignment, &cpu, &gpu) == UINT32_MAX) {
+                DeferFree({ memory, 0 });
+                return;
+            }
+            memcpy(cpu, rgba + size_t(y) * stride, bytes);
+            const DkCopyBuf src = { gpu, 0, 0 };
+            const DkImageRect rect = { 0, y, 0, w, rows, 1 };
+            dkCmdBufCopyBufferToImage(cmdbuf, &src, &view, &rect, 0);
+            y += rows;
+        }
+
+        if (t.hasImage) {
+            DeferFree({ t.mem, 0 });
+        }
+        t.mem = memory;
+        t.image = image;
         t.hasImage = true;
         t.width = w;
         t.height = h;
-
-        uint8_t* cpu;
-        DkGpuAddr gpu;
-        if (UploadAlloc(w * h * 4, 256, &cpu, &gpu) == UINT32_MAX) {
-            return;
-        }
-        memcpy(cpu, rgba, w * h * 4);
-        DkImageView view;
-        dkImageViewDefaults(&view, &t.image);
-        DkCopyBuf src = { gpu, 0, 0 }; // tightly packed rows
-        DkImageRect rect = { 0, 0, 0, w, h, 1 };
-        dkCmdBufCopyBufferToImage(cmdbuf, &src, &view, &rect, 0);
         RequestFullBarrier();
         WriteImageDescriptor(id, t.image);
         texturesDirty = true;
@@ -2381,7 +2407,7 @@ const char* GfxRenderingAPIDeko3d::GetName() {
 }
 
 int GfxRenderingAPIDeko3d::GetMaxTextureSize() {
-    return 16384;
+    return kMaxTextureSize;
 }
 
 GfxClipParameters GfxRenderingAPIDeko3d::GetClipParameters() {
