@@ -32,6 +32,7 @@
 #include "ship/utils/macUtils.h"
 #elif defined(__SWITCH__)
 #include <SDL2/SDL.h>
+#include <switch.h>
 #include <glad/glad.h>
 #include "ship/port/switch/SwitchImpl.h"
 #else
@@ -752,6 +753,14 @@ void GfxWindowBackendSDL2::HandleEvents() {
 }
 
 bool GfxWindowBackendSDL2::IsFrameReady() {
+#ifdef __SWITCH__
+    // SDL still needs to pump applet events while the deko3d swapchain is in the background,
+    // but acquiring another display buffer here can block until focus returns.
+    if (mUseDeko3d && appletGetFocusState() != AppletFocusState_InFocus) {
+        svcSleepThread(16666667);
+        return false;
+    }
+#endif
     return true;
 }
 
