@@ -1369,20 +1369,22 @@ struct GfxRenderingAPIDeko3d::Impl {
         RequestBarrier();
     }
 
-    // Before overwriting a texture slot's descriptor or image: if a draw since the last barrier
-    // sampled it, those draws must finish first.
-    void GuardTextureWrite(TextureDk& t) {
-        if (t.lastUseSerial != barrierEpoch) {
+    // Protect the descriptor and image before overwriting them. Epochs
+    // describe recorded GPU ordering, not completion on the CPU.
+    void GuardTextureWrite(TextureDk& texture) {
+        if (!Recording()) {
+            // A new descriptor has no queued readers. An existing descriptor
+            // can still be sampled by submitted Fast3D or ImGui work, even
+            // when a later barrier has already advanced the recording epoch.
+            if (texture.hasImage) {
+                dkQueueWaitIdle(queue);
+                ++barrierEpoch;
+            }
             return;
         }
-        if (Recording()) {
+        if (texture.lastUseSerial == barrierEpoch) {
             RequestBarrier();
             EmitPendingBarrier();
-        } else {
-            // Between frames the draws that sampled it are in the frame just submitted, and a
-            // barrier cannot be recorded: wait for the GPU instead (rare: a framebuffer resize).
-            dkQueueWaitIdle(queue);
-            barrierEpoch++;
         }
     }
 
