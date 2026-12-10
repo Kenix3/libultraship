@@ -109,6 +109,14 @@ cmake --build build-switch --target libultraship
 
 LibUltraShip uses SDL3 for input and deko3d for presentation on Switch. The consumer still links the library into its homebrew application and packages the NRO. The first build fetches pinned SDL3 and UAM source archives. Offline builds can supply the patched SDL3 source with `FETCHCONTENT_SOURCE_DIR_SDL3` and the UAM donor root with `FETCHCONTENT_SOURCE_DIR_DEKO3D_UAM`.
 
+Set `gSettings.Deko3d.PreparedVertexAtlas` before initializing the window to
+reserve a separate 16 MiB GPU block for immutable packed vertex packets. A
+renderer consumer can create a packet with `GfxRenderingAPIDeko3d::PrepareVertices`
+and submit it with `DrawPreparedTriangles`. Use the active shader’s vertex
+format. Optional prefix and suffix spans draw around the prepared body with
+the current rendering state. The ordinary upload ring handles packets the
+atlas cannot retain and all submissions when the atlas is disabled.
+
 ## Build Configuration Options
 
 Key CMake options that porters should be aware of:
