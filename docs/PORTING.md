@@ -24,6 +24,7 @@ LUS supports the following platforms and rendering backends:
 | **iOS** | OpenGL, Metal |
 | **Android** | OpenGL ES |
 | **OpenBSD** | OpenGL |
+| **Nintendo Switch** | deko3d |
 
 ---
 
@@ -109,9 +110,19 @@ cmake --build build-switch --target libultraship
 
 LibUltraShip uses SDL3 for input and deko3d for presentation on Switch. The consumer still links the library into its homebrew application and packages the NRO. The first build fetches pinned SDL3 and UAM source archives. Offline builds can supply the patched SDL3 source with `FETCHCONTENT_SOURCE_DIR_SDL3` and the UAM donor root with `FETCHCONTENT_SOURCE_DIR_DEKO3D_UAM`.
 
-Set `gSettings.Deko3d.PreparedVertexAtlas` before initializing the window to
-reserve a separate 16 MiB GPU block for immutable packed vertex packets. A
-renderer consumer can create a packet with `GfxRenderingAPIDeko3d::PrepareVertices`
+The backend starts with two frame slots and 48 MiB of upload memory per slot.
+Set these integer console variables before initializing the window. Each
+defaults to `0`.
+
+| Variable | Effect when set to `1` |
+| :--- | :--- |
+| `gSettings.Deko3d.WideStaging` | Allocates 64 MiB of upload memory per slot. |
+| `gSettings.Deko3d.SubmitStagingPrefix` | With wide staging enabled, submits the recorded command list once when an upload crosses 48 MiB and still fits. |
+| `gSettings.Deko3d.ThreeFrameSlots` | Allocates a third frame slot for commands and uploads. |
+| `gSettings.Deko3d.FenceBeforePresent` | Places the frame storage fence after command submission and before presentation. The swapchain tracks presentation separately. |
+| `gSettings.Deko3d.PreparedVertexAtlas` | Reserves a separate 16 MiB GPU block for immutable packed vertex packets. |
+
+A renderer consumer can create a packet with `GfxRenderingAPIDeko3d::PrepareVertices`
 and submit it with `DrawPreparedTriangles`. Use the active shader’s vertex
 format. Optional prefix and suffix spans draw around the prepared body with
 the current rendering state. The ordinary upload ring handles packets the
