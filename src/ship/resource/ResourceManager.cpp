@@ -412,7 +412,18 @@ ResourceManager::LoadResourcesProcess(const ResourceFilter& filter) {
 
     for (size_t i = 0; i < fileList->size(); i++) {
         auto fileName = std::string(fileList->operator[](i));
-        auto resource = LoadResource({ fileName, filter.Owner, filter.Parent });
+        ResourceIdentifier identifier{ std::move(fileName), filter.Owner, filter.Parent };
+        while (identifier.IsPath() && OtrSignatureCheck(identifier.GetPath().c_str())) {
+            identifier.SetPath(identifier.GetPath().substr(7));
+        }
+
+        // This method already runs as one thread-pool task. Loading each file
+        // through LoadResource() would submit another task to the same pool and
+        // wait for it, which deadlocks when the pool has one worker.
+        auto resource = GetCachedResource(identifier);
+        if (resource == nullptr) {
+            resource = LoadResourceProcess(identifier);
+        }
         loadedList->push_back(resource);
     }
 
