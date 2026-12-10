@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ship/resource/File.h"
@@ -396,4 +398,36 @@ TEST(MetaAliasResolution, AltDirectoryUnloadEvictsAliasedResource) {
     h.manager->UnloadResources(Ship::IResource::gAltAssetPrefix + "*");
 
     EXPECT_EQ(h.manager->GetCachedResource(altBase), nullptr);
+}
+
+TEST(ResourceBulkLoad, CompletesWithOneWorker) {
+    MetaAliasHarness h;
+    h.Mount("bulk", { { "bulk/first.bin", HeaderedBlob("first") }, { "bulk/second.bin", HeaderedBlob("second") } });
+
+    auto result = h.manager->LoadResourcesAsync("bulk/*");
+
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    const auto loaded = result.get();
+    ASSERT_NE(loaded, nullptr);
+    ASSERT_EQ(loaded->size(), 2u);
+    std::unordered_set<std::string> payloads;
+    for (const auto& resource : *loaded) {
+        payloads.insert(MetaAliasHarness::PayloadOf(resource));
+    }
+    EXPECT_EQ(payloads, (std::unordered_set<std::string>{ "first", "second" }));
+}
+
+TEST(ResourceBulkLoad, PreservesAWarmBaseWhenTheAlternateIsUncached) {
+    MetaAliasHarness h;
+    const std::string altBase = Ship::IResource::gAltAssetPrefix + kBase;
+    h.Mount("textures", { { kBase, HeaderedBlob("base") }, { altBase, HeaderedBlob("alternate") } });
+    ASSERT_EQ(h.Load(kBase), "base");
+    h.manager->SetAltAssetsEnabled(true);
+
+    const auto loaded = h.manager->LoadResourcesAsync(kBase).get();
+
+    ASSERT_NE(loaded, nullptr);
+    ASSERT_EQ(loaded->size(), 1u);
+    EXPECT_EQ(MetaAliasHarness::PayloadOf(loaded->front()), "base");
+    EXPECT_EQ(h.manager->GetCachedResource(altBase, true), nullptr);
 }
