@@ -33,6 +33,9 @@
 #include "fast/lus_gbi.h"
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
+#ifdef __SWITCH__
+#include "fast/backends/gfx_deko3d.h"
+#endif
 
 #include "ship/window/gui/Gui.h"
 #include "ship/resource/ResourceManager.h"
@@ -495,10 +498,21 @@ void Interpreter::TextureCacheClear() {
 
 void Interpreter::ShaderCacheClear() {
 #ifdef __SWITCH__
-    Flush();
+    auto* deko3d = dynamic_cast<GfxRenderingAPIDeko3d*>(mRapi);
+    if (!deko3d || deko3d->CanRetireFast3dShaders()) {
+        Flush();
+    } else {
+        // Shutdown released the GPU resources needed to record this CPU batch.
+        mBufVboLen = 0;
+        mBufVboNumTris = 0;
+    }
     mColorCombinerPool.clear();
     mPrevCombiner = mColorCombinerPool.end();
     mRenderingState.mShaderProgram = nullptr;
+    if (deko3d) {
+        deko3d->RetireFast3dShaders();
+        return;
+    }
 #endif
     mRapi->ClearShaderCache();
 }

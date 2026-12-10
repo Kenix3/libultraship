@@ -2448,6 +2448,17 @@ void GfxRenderingAPIDeko3d::LoadShader(ShaderProgram* newPrg) {
 }
 
 void GfxRenderingAPIDeko3d::ClearShaderCache() {
+    // Raw backend calls can occur while the interpreter still holds live program references.
+}
+
+bool GfxRenderingAPIDeko3d::CanRetireFast3dShaders() const {
+    return mImpl->codeHeap.block && mImpl->queue && mImpl->cmdbuf;
+}
+
+void GfxRenderingAPIDeko3d::RetireFast3dShaders() {
+    if (!CanRetireFast3dShaders()) {
+        return;
+    }
     auto& renderer = *mImpl;
     if (renderer.codeHeap.offset != 0) {
         // The interpreter has flushed its old batch. Retire both submitted and
@@ -2650,10 +2661,7 @@ FilteringMode GfxRenderingAPIDeko3d::GetTextureFilter() {
 }
 
 void GfxRenderingAPIDeko3d::SetSrgbMode() {
-    if (!mImpl->srgbMode) {
-        mImpl->srgbMode = true;
-        ClearShaderCache();
-    }
+    mImpl->srgbMode = true;
 }
 
 bool GfxRenderingAPIDeko3d::IsSrgbModeEnabled() const {
