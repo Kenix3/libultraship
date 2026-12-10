@@ -804,6 +804,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     // pipeline-ish state
     bool depthTest = false, depthMask = false, decal = false, useAlpha = false;
     int8_t boundDepthState = -1, boundDecal = -1, boundBlend = -1;
+    float boundSlopeBias = 0.0f;
     float primDepth = 0.0f;
     int vpX = 0, vpY = 0, vpW = 0, vpH = 0;
     int scX = 0, scY = 0, scW = 0, scH = 0;
@@ -2091,29 +2092,33 @@ struct GfxRenderingAPIDeko3d::Impl {
             dkCmdBufBindDepthStencilState(cmdbuf, &ds);
             boundDepthState = depthState;
         }
-        if ((int8_t)decal != boundDecal) {
+        float slopeBias = 0.0f;
+        if (decal) {
+            switch (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
+                case 1:
+                    slopeBias = -static_cast<float>(fb.height) / 120.0f;
+                    break;
+                case 2:
+                    slopeBias = -static_cast<float>(fb.height) / 100.0f;
+                    break;
+                default:
+                    slopeBias = -2.0f;
+                    break;
+            }
+        }
+        if (static_cast<int8_t>(decal) != boundDecal || slopeBias != boundSlopeBias) {
             DkRasterizerState rs;
             dkRasterizerStateDefaults(&rs);
             rs.depthClampEnable = 1;
             rs.cullMode = DkFace_None;
             if (decal) {
-                float ssdb = -2.0f;
-                switch (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
-                    case 1:
-                        ssdb = -1.0f * (float)fb.height / 120.0f;
-                        break;
-                    case 2:
-                        ssdb = -1.0f * (float)fb.height / 100.0f;
-                        break;
-                    default:
-                        break;
-                }
                 rs.depthBiasEnableMask = DkPolygonFlag_Fill;
-                // glPolygonOffset(ssdb, -2); Mesa's nvc0 doubles the units for the hardware
-                dkCmdBufSetDepthBias(cmdbuf, -2.0f * 2.0f, 0.0f, ssdb);
+                // glPolygonOffset(slopeBias, -2); Mesa's nvc0 doubles the units for the hardware
+                dkCmdBufSetDepthBias(cmdbuf, -4.0f, 0.0f, slopeBias);
             }
             dkCmdBufBindRasterizerState(cmdbuf, &rs);
             boundDecal = decal;
+            boundSlopeBias = slopeBias;
         }
         if ((int8_t)useAlpha != boundBlend) {
             DkColorState cs;
