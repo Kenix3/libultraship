@@ -468,18 +468,13 @@ std::shared_ptr<ResourceLoader> ResourceManager::GetResourceLoader() {
 }
 
 size_t ResourceManager::UnloadResource(const ResourceIdentifier& identifier) {
-    // Store a shared pointer here so that erase doesn't destruct the resource.
-    // The resource will attempt to load other resources on the destructor, and this will fail because we already hold
-    // the mutex.
-    std::variant<ResourceLoadError, std::shared_ptr<IResource>> value = nullptr;
-    size_t ret = 0;
-    // We can only erase the resource if we have any resources for that owner.
-    if (mResourceCache.contains(identifier)) {
+    decltype(mResourceCache)::node_type resource;
+    {
         const std::lock_guard<std::mutex> lock(mMutex);
-        mResourceCache.erase(identifier);
+        resource = mResourceCache.extract(identifier);
     }
-
-    return ret;
+    // A resource destructor can re-enter the resource manager.
+    return resource.empty() ? 0 : 1;
 }
 
 size_t ResourceManager::UnloadResource(const std::string& filePath) {
