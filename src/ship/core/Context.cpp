@@ -2,6 +2,7 @@
 #include "ship/bridge/Bridge.h"
 #include "ship/core/TickableComponent.h"
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <algorithm>
 #include <queue>
@@ -56,42 +57,64 @@ void ClearBridgeCachesIfPresent(Context* context) {
 // may already have been torn down.
 
 Context::~Context() {
+    auto resources = GetChildren().Get<ResourceManager>();
+    auto loggers = GetChildren().Get<Logger>();
+    // Atomically reserve the complete owned set against draining, then close
+    // every admission and cancel every queue before releasing those reservations.
+    // An active operation or cache finalizer in one manager may use another.
+    ResourceManager::CloseForContext(*resources);
+    for (const auto& resource : *resources) {
+        if (!resource->Shutdown()) {
+            // Context teardown belongs to its owning thread. Continuing from an admitted
+            // callback would tear down bridges and siblings while it was still using them.
+            std::terminate();
+        }
+    }
     ClearBridgeCachesIfPresent(this);
 
     if (spdlog::default_logger()) {
         SPDLOG_TRACE("destruct context");
     }
-    auto window = GetChildren().GetFirst<Window>();
-    if (window) {
+    if (auto window = GetChildren().GetFirst<Window>()) {
         window->SaveWindowToConfig();
     }
 
     auto config = GetChildren().GetFirst<Config>();
 
 #ifdef ENABLE_SCRIPTING
-    auto scriptLoader = GetChildren().GetFirst<ScriptLoader>();
-    if (scriptLoader) {
+    if (auto scriptLoader = GetChildren().GetFirst<ScriptLoader>()) {
         scriptLoader->UnloadAll();
     }
 #endif
 
-    // Tear down all children before logging shuts down. The Logger is (intentionally)
-    // the first child added in CreateDefaultInstance, so a plain Remove(true) would
-    // destroy it first and shut spdlog down while the remaining components' destructors
-    // are still running (several of them log). Hold the Logger aside, remove everything
-    // else, then remove the Logger last so it — and spdlog — outlive the other teardown.
-    auto logger = GetChildren().GetFirst<Logger>();
-    if (logger) {
+    // Tear down all children before logging shuts down. Hold every directly owned
+    // Logger aside: the component model permits more than one, and destroying any
+    // one of them shuts down process-global spdlog.
+    for (const auto& logger : *loggers) {
         GetChildren().Remove(logger, true);
     }
     GetChildren().Remove(true);
 
     if (config) {
         config->Save();
+        config.reset();
     }
 
-    // Finally drop the Logger, which shuts spdlog down, after everything else is gone.
-    logger.reset();
+    // Resource cancellation deliberately releases caller-owned captures away
+    // from lifecycle and BS locks. Wait for every directly owned manager lane;
+    // managers outside this Context must never become a teardown dependency. A
+    // Context released by one of its own disposal lanes violates the owner-thread
+    // contract and is rejected instead of waiting on itself.
+    for (const auto& resource : *resources) {
+        if (!resource->WaitForDeferredDisposals()) {
+            std::terminate();
+        }
+    }
+    resources.reset();
+
+    // Finally drop every Logger after everything else is gone. The first destructor
+    // shuts spdlog down; later Logger destructors tolerate the now-null default.
+    loggers.reset();
     // spdlog shutdown is now owned by the Logger component which was destroyed above.
 }
 

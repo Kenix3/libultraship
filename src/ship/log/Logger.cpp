@@ -20,8 +20,8 @@ Logger::Logger(const std::string& appName, const std::string& logFilePath)
 }
 
 Logger::~Logger() {
-    SPDLOG_TRACE("destruct logger");
-    if (spdlog::default_logger()) {
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct logger");
         spdlog::shutdown();
     }
 }

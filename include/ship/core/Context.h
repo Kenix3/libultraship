@@ -152,6 +152,7 @@ class Context : public Component {
      * @param shortName      Short application identifier.
      */
     Context(std::string name, std::string shortName);
+    /** @brief Tears down components on the Context's owning thread after resource work retires. */
     ~Context();
 
     /** @brief Returns the short application identifier. */
