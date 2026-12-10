@@ -1,4 +1,7 @@
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -72,6 +75,52 @@ class UnreadableFileArchive : public LusTest::TestRamArchive {
 
   private:
     std::string mUnreadable;
+};
+
+class GatedFileArchive final : public LusTest::TestRamArchive {
+  public:
+    GatedFileArchive(std::string path, std::string content, bool unreadable)
+        : TestRamArchive("ram://gated", { { path, std::move(content) } }), mPath(std::move(path)),
+          mUnreadable(unreadable), mReleaseFuture(mRelease.get_future()) {
+    }
+
+    std::future<void> Entered() {
+        return mEntered.get_future();
+    }
+
+    void Release() {
+        mRelease.set_value();
+    }
+
+    std::shared_ptr<Ship::File> LoadFile(const std::string& path) override {
+        if (path == mPath) {
+            if (mFirst.exchange(false)) {
+                mEntered.set_value();
+                mReleaseFuture.wait();
+            }
+            if (mUnreadable) {
+                return nullptr;
+            }
+        }
+        return TestRamArchive::LoadFile(path);
+    }
+
+  private:
+    std::string mPath;
+    bool mUnreadable;
+    std::atomic_bool mFirst{ true };
+    std::promise<void> mEntered;
+    std::promise<void> mRelease;
+    std::future<void> mReleaseFuture;
+};
+
+class RenamingBlobFactory final : public Ship::ResourceFactoryBinary {
+  public:
+    std::shared_ptr<Ship::IResource> ReadResource(std::shared_ptr<Ship::File> file,
+                                                  std::shared_ptr<Ship::ResourceInitData> initData) override {
+        initData->Identifier.SetPath(kAlias);
+        return Ship::ResourceFactoryBinaryBlobV0().ReadResource(std::move(file), std::move(initData));
+    }
 };
 
 struct MetaAliasHarness {
@@ -396,4 +445,77 @@ TEST(MetaAliasResolution, AltDirectoryUnloadEvictsAliasedResource) {
     h.manager->UnloadResources(Ship::IResource::gAltAssetPrefix + "*");
 
     EXPECT_EQ(h.manager->GetCachedResource(altBase), nullptr);
+}
+
+TEST(ResourcePublication, AnOldMissKeepsTheReplacementCached) {
+    MetaAliasHarness h;
+    const std::string path = "alt/texture.bin";
+    auto archive = std::make_shared<GatedFileArchive>(path, HeaderedBlob("archive"), true);
+    h.Mount(archive);
+    auto entered = archive->Entered();
+    auto load = h.manager->LoadResourceAsync(path, true);
+    const auto status = entered.wait_for(std::chrono::seconds(3));
+    auto replacement = std::make_shared<Ship::Blob>();
+    h.manager->CacheExternalResource(path, replacement);
+    archive->Release();
+
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(load.get(), replacement);
+    EXPECT_EQ(h.manager->GetCachedResource(path, true), replacement);
+}
+
+TEST(ResourcePublication, UnloadCancelsAnInFlightLoad) {
+    MetaAliasHarness h;
+    const std::string path = "alt/texture.bin";
+    auto archive = std::make_shared<GatedFileArchive>(path, HeaderedBlob("archive"), false);
+    h.Mount(archive);
+    auto entered = archive->Entered();
+    auto load = h.manager->LoadResourceAsync(path, true);
+    const auto status = entered.wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(h.manager->UnloadResource(path), 0u);
+    archive->Release();
+
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(load.get(), nullptr);
+    EXPECT_EQ(h.manager->GetCachedResource(path, true), nullptr);
+    EXPECT_EQ(h.manager->UnloadResource(path), 0u);
+    EXPECT_EQ(MetaAliasHarness::PayloadOf(h.manager->LoadResource(path, true)), "archive");
+}
+
+TEST(ResourcePublication, UnloadingADifferentOwnerDoesNotCancelTheLoad) {
+    MetaAliasHarness h;
+    const std::string path = "alt/texture.bin";
+    auto archive = std::make_shared<GatedFileArchive>(path, HeaderedBlob("archive"), false);
+    h.Mount(archive);
+    auto entered = archive->Entered();
+    auto load = h.manager->LoadResourceAsync(path, true);
+    const auto status = entered.wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(h.manager->UnloadResource(Ship::ResourceIdentifier(path, 42, nullptr)), 0u);
+    archive->Release();
+
+    ASSERT_EQ(status, std::future_status::ready);
+    const auto loaded = load.get();
+    EXPECT_EQ(MetaAliasHarness::PayloadOf(loaded), "archive");
+    EXPECT_EQ(h.manager->GetCachedResource(path, true), loaded);
+}
+
+TEST(ResourcePublication, FactoryMetadataChangesKeepTheOriginalCacheKey) {
+    MetaAliasHarness h;
+    h.Mount("renaming", { { kBase, BareBlob("archive") } });
+    const auto type = static_cast<uint32_t>(Ship::ResourceType::Blob);
+    ASSERT_TRUE(h.manager->GetResourceLoader()->RegisterResourceFactory(std::make_shared<RenamingBlobFactory>(),
+                                                                        RESOURCE_FORMAT_BINARY, "Blob", type, 1));
+    auto initData = std::make_shared<Ship::ResourceInitData>();
+    initData->Identifier = Ship::ResourceIdentifier(kBase, 42, nullptr);
+    initData->ByteOrder = Ship::Endianness::Native;
+    initData->Type = type;
+    initData->ResourceVersion = 1;
+    initData->Format = RESOURCE_FORMAT_BINARY;
+    const auto original = initData->Identifier;
+
+    const auto loaded = h.manager->LoadResourceProcess(initData->Identifier, true, initData);
+    EXPECT_EQ(MetaAliasHarness::PayloadOf(loaded), "archive");
+    EXPECT_EQ(initData->Identifier.GetPath(), kAlias);
+    EXPECT_EQ(h.manager->GetCachedResource(original, true), loaded);
+    EXPECT_EQ(h.manager->GetCachedResource(initData->Identifier, true), nullptr);
 }
