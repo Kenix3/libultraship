@@ -109,6 +109,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI {
 
   private:
     friend class Interpreter;
+    bool CanRetireFast3dShaders() const;
     // The interpreter must flush its batch and discard all cached shader program references first.
     void RetireFast3dShaders();
 

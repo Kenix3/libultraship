@@ -497,12 +497,20 @@ void Interpreter::TextureCacheClear() {
 void Interpreter::ShaderCacheClear() {
 #ifdef __SWITCH__
     if (auto* deko3d = dynamic_cast<GfxRenderingAPIDeko3d*>(mRapi)) {
-        // Keep the current program and combiner alive until the pending batch is recorded.
-        Flush();
+        const bool canRetire = deko3d->CanRetireFast3dShaders();
+        if (canRetire) {
+            // Keep the current program and combiner alive until the pending batch is recorded.
+            Flush();
+        } else {
+            mBufVboLen = 0;
+            mBufVboNumTris = 0;
+        }
         mColorCombinerPool.clear();
         mPrevCombiner = mColorCombinerPool.end();
         mRenderingState.mShaderProgram = nullptr;
-        deko3d->RetireFast3dShaders();
+        if (canRetire) {
+            deko3d->RetireFast3dShaders();
+        }
         return;
     }
 #endif
@@ -5595,13 +5603,15 @@ extern "C" void gfx_texture_cache_clear() {
 extern "C" void gfx_shader_cache_clear() {
     auto instance = Fast::mInstance.lock();
 #ifdef __SWITCH__
-    instance->ShaderCacheClear();
-#else
+    if (dynamic_cast<Fast::GfxRenderingAPIDeko3d*>(instance->GetCurrentRenderingAPI())) {
+        instance->ShaderCacheClear();
+        return;
+    }
+#endif
     instance->mColorCombinerPool.clear();
     instance->mPrevCombiner = instance->mColorCombinerPool.end();
     instance->mRenderingState.mShaderProgram = nullptr;
     instance->mRapi->ClearShaderCache();
-#endif
 }
 
 extern "C" void gfx_register_fb_texture(const void* cpuAddr, int fbId) {
