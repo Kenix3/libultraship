@@ -28,6 +28,9 @@ enum WindowBackend {
     FAST3D_DXGI_DX11 = 1,
     FAST3D_SDL_OPENGL = 2,
     FAST3D_SDL_METAL = 3,
+#ifdef __SWITCH__
+    FAST3D_SDL_DEKO3D = 4,
+#endif
 };
 
 /**
@@ -59,6 +62,10 @@ class Fast3dWindow : public Ship::Window {
                  std::shared_ptr<Ship::ConsoleVariable> consoleVariables = nullptr,
                  std::shared_ptr<Ship::ControlDeck> controlDeck = nullptr);
     ~Fast3dWindow();
+
+#ifdef __SWITCH__
+    void ShutdownNativeRenderer();
+#endif
 
     void Close() override;
     void RunGuiOnly() override;
@@ -126,6 +133,9 @@ class Fast3dWindow : public Ship::Window {
 
   private:
     GfxRenderingAPI* mRenderingApi;
+#ifdef __SWITCH__
+    bool mSwitchWindowInitialized = false;
+#endif
     GfxWindowBackend* mWindowManagerApi;
     std::shared_ptr<Interpreter> mInterpreter = nullptr;
     std::shared_ptr<Ship::ConsoleVariable> mConsoleVariables;

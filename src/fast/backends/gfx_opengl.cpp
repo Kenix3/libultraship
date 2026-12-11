@@ -589,7 +589,7 @@ void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width
     textures[mCurrentTextureIds[mCurrentTile]].height = height;
 }
 
-#ifdef USE_OPENGLES
+#ifndef GL_MIRROR_CLAMP_TO_EDGE
 #define GL_MIRROR_CLAMP_TO_EDGE 0x8743
 #endif
 

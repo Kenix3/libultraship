@@ -25,6 +25,10 @@ target_sources(libultraship PRIVATE ${Source_Files__Resource} ${Source_Files__Re
 
 file(GLOB Source_Files__Graphic RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "backends/*.cpp")
 
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    list(FILTER Source_Files__Graphic EXCLUDE REGEX "backends/gfx_deko3d[.]cpp$")
+endif()
+
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
     list(FILTER Source_Files__Graphic EXCLUDE REGEX "graphic/Fast3D/backends/gfx_dxgi*")
     list(FILTER Source_Files__Graphic EXCLUDE REGEX "graphic/Fast3D/backends/gfx_direct3d*")
