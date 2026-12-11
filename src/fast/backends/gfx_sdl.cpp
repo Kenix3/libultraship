@@ -31,6 +31,7 @@
 #elif defined(__SWITCH__)
 #include <SDL3/SDL.h>
 #include <glad/glad.h>
+#include <switch.h>
 #else
 #include <SDL3/SDL.h>
 #define GL_GLEXT_PROTOTYPES 1
@@ -774,6 +775,13 @@ void GfxWindowBackendSDL::HandleEvents() {
 }
 
 bool GfxWindowBackendSDL::IsFrameReady() {
+#ifdef __SWITCH__
+    // HandleEvents still pumps applet events while deko3d skips background acquisition.
+    if (mUseDeko3d && appletGetFocusState() != AppletFocusState_InFocus) {
+        svcSleepThread(16666667);
+        return false;
+    }
+#endif
     return true;
 }
 
