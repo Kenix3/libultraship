@@ -5,6 +5,10 @@
 #include <string>
 #include <list>
 #include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <future>
 #include <mutex>
 #include <queue>
 #include <variant>
@@ -59,13 +63,21 @@ struct ResourceFilter {
  * Obtain the instance from `Context::GetChildren().GetFirst<ResourceManager>()`.
  */
 class ResourceManager : public Component {
-    friend class ResourceLoader;
     typedef enum class ResourceLoadError { None, NotCached, NotFound } ResourceLoadError;
 
   public:
     explicit ResourceManager(std::shared_ptr<ThreadPool> threadPool = nullptr,
                              std::shared_ptr<Keystore> keystore = nullptr);
-    ~ResourceManager();
+    ~ResourceManager() override;
+
+    /**
+     * @brief Closes admission, cancels queued resource work, and retires active operations.
+     * Abandoned futures are settled during cancellation. Abandoned input is released off the pool lock.
+     * @return true once resource retirement is complete. Calls on the executor or from within an active
+     *         operation may return false while retirement continues. An off-executor owner can
+     *         call again to wait before tearing down components used by resource work.
+     */
+    bool Shutdown();
 
     /** @brief Returns the ArchiveManager that manages the mounted archives. */
     std::shared_ptr<ArchiveManager> GetArchiveManager();
@@ -437,19 +449,174 @@ class ResourceManager : public Component {
     std::shared_ptr<ResourceInitData> ResolveMetaAlias(const ResourceIdentifier& identifier);
 
   private:
-    std::unordered_map<ResourceIdentifier, std::variant<ResourceLoadError, std::shared_ptr<IResource>>,
-                       ResourceIdentifierHash>
-        mResourceCache;
-    std::shared_ptr<ResourceLoader> mResourceLoader;
-    std::shared_ptr<ArchiveManager> mArchiveManager;
+    friend class Context;
+    friend struct ResourceManagerLifecycleProbe;
+    using CacheEntry = std::variant<ResourceLoadError, std::shared_ptr<IResource>>;
+    using Cache = std::unordered_map<ResourceIdentifier, CacheEntry, ResourceIdentifierHash>;
+
+    struct Dependencies {
+        std::shared_ptr<ArchiveManager> Archives;
+        std::shared_ptr<ResourceLoader> Loader;
+    };
+    using PendingJob = std::function<void(ResourceManager*, const Dependencies&)>;
+
+    struct PendingJobNode {
+        PendingJob Job;
+        PendingJobNode* Next = nullptr;
+    };
+
+    struct DisposalLane {
+        std::once_flag Start;
+        std::mutex Mutex;
+        std::condition_variable Changed;
+        PendingJobNode* Head = nullptr;
+        PendingJobNode* Tail = nullptr;
+        size_t Pending = 0;
+        size_t Waiters = 0;
+        bool Stopping = false;
+    };
+
+    enum class Lifecycle { Open, AdmissionClosed, Draining, Finalizing, Closed };
+    struct LifecycleState {
+        std::mutex Mutex;
+        std::condition_variable Retired;
+        Lifecycle Phase = Lifecycle::Open;
+        std::thread::id ShutdownThread;
+        size_t ActiveOperations = 0;
+        size_t LiveLeases = 0;
+        size_t ShutdownWaiters = 0;
+        size_t DrainDeferrals = 0;
+        size_t NextJobId = 0;
+        std::unordered_map<size_t, std::unique_ptr<PendingJobNode>> PendingJobs;
+        std::shared_ptr<DisposalLane> Disposals = std::make_shared<DisposalLane>();
+    };
+
+    class ContextShutdownBatch {
+      public:
+        ContextShutdownBatch() = default;
+        ContextShutdownBatch(const ContextShutdownBatch&) = delete;
+        ContextShutdownBatch& operator=(const ContextShutdownBatch&) = delete;
+        ContextShutdownBatch(ContextShutdownBatch&& other) noexcept;
+        ContextShutdownBatch& operator=(ContextShutdownBatch&&) = delete;
+        ~ContextShutdownBatch();
+
+        void Release() noexcept;
+
+      private:
+        friend class ResourceManager;
+        explicit ContextShutdownBatch(std::vector<std::shared_ptr<LifecycleState>> states);
+        std::vector<std::shared_ptr<LifecycleState>> mStates;
+        bool mArmed = false;
+    };
+
+    struct QueueStub {
+        ~QueueStub();
+        std::weak_ptr<LifecycleState> State;
+        size_t Id = 0;
+    };
+
+    // Both direct calls and queue claims acquire a lease before touching dependencies. Internal
+    // calls reuse the snapshot so admitted work can finish after admission has closed.
+    class Operation {
+      public:
+        explicit Operation(ResourceManager& manager);
+        Operation(LifecycleState& state, const std::weak_ptr<Component>& owner, size_t jobId);
+        ~Operation();
+        Operation(const Operation&) = delete;
+        Operation& operator=(const Operation&) = delete;
+
+        explicit operator bool() const;
+        static bool HasCurrent();
+        static bool IsCurrent(const ResourceManager& manager);
+        void Run();
+
+        Dependencies Deps;
+
+      private:
+        void BeginLocked(ResourceManager& manager, std::shared_ptr<Component> owner);
+        static thread_local Operation* sCurrent;
+        Operation* mPrevious = nullptr;
+        ResourceManager* mManager = nullptr;
+        std::shared_ptr<Component> mKeepAlive;
+        std::unique_ptr<PendingJobNode> mJob;
+    };
+
+    bool IsOnExecutor() const;
+    bool ShouldLoadInline() const;
+    static ContextShutdownBatch ClaimContextShutdown(const std::vector<std::shared_ptr<ResourceManager>>& managers);
+    static void CloseForContext(const std::vector<std::shared_ptr<ResourceManager>>& managers);
+    void CloseAdmissionAndCancelQueued() noexcept;
+    void CloseAdmissionAndCancelQueuedLocked() noexcept;
+    bool ShutdownImpl(bool waitForLeaseOwners);
+    bool StartDisposalLane();
+    static void RunDisposalLane(const std::shared_ptr<DisposalLane>& lane);
+    static void EnqueueDisposalLocked(LifecycleState& state, std::unique_ptr<PendingJobNode> node) noexcept;
+    static void StopDisposalLane(const std::shared_ptr<DisposalLane>& lane) noexcept;
+    bool WaitForDeferredDisposals();
+    bool BeginFinalizationLocked();
+    void FinishOperation();
+    void FinishShutdown();
+    bool QueueJob(PendingJob& job, BS::priority_t priority);
+    template <typename Work> auto Submit(Work work, BS::priority_t priority);
+
+    std::shared_ptr<File> LoadFile(const Dependencies& deps, const ResourceIdentifier& identifier);
+    std::shared_ptr<ResourceInitData> ResolveMetaAlias(const Dependencies& deps, const ResourceIdentifier& identifier);
+    std::shared_ptr<IResource> LoadResourceInline(const Dependencies& deps, const ResourceIdentifier& identifier,
+                                                  bool loadExact = false,
+                                                  std::shared_ptr<ResourceInitData> initData = nullptr);
+    template <typename Result> Result ReadResource(const ResourceIdentifier& identifier, Result (IResource::*read)());
+    std::shared_ptr<IResource> LoadResourceImpl(const Dependencies& deps, const ResourceIdentifier& identifier,
+                                                bool loadExact, std::shared_ptr<ResourceInitData> initData);
+    std::shared_ptr<std::vector<std::shared_ptr<IResource>>> LoadResourcesImpl(const Dependencies& deps,
+                                                                               const ResourceFilter& filter);
+    void UnloadResourcesImpl(const Dependencies& deps, const ResourceFilter& filter);
+    bool WriteResourceImpl(const Dependencies& deps, const ResourceIdentifier& identifier,
+                           const std::vector<uint8_t>& data, bool unloadFile);
+    void ReplaceCacheEntry(const ResourceIdentifier& identifier, CacheEntry value);
+    size_t EraseCacheEntry(const ResourceIdentifier& identifier);
+
+    // The pool remains owned even after retirement. Only the pool's final owner destroys it.
+    const std::shared_ptr<ThreadPool> mThreadPool;
+    const std::shared_ptr<Keystore> mKeystore;
+    const std::shared_ptr<LifecycleState> mState = std::make_shared<LifecycleState>();
+    Dependencies mDependencies;
+
+    Cache mResourceCache;
+    struct LoadState {
+        size_t active = 0;
+        uint64_t generation = 0;
+    };
+
+    // The record exists only while at least one load can publish this exact key.
+    class PendingLoad {
+      public:
+        PendingLoad(ResourceManager& manager, const ResourceIdentifier& identifier);
+        ~PendingLoad();
+        PendingLoad(const PendingLoad&) = delete;
+        PendingLoad& operator=(const PendingLoad&) = delete;
+
+        const ResourceIdentifier& Identifier() const {
+            return mIdentifier;
+        }
+
+        uint64_t Generation() const {
+            return mGeneration;
+        }
+
+      private:
+        ResourceManager& mManager;
+        // A resource factory may mutate the caller's override metadata.
+        const ResourceIdentifier mIdentifier;
+        uint64_t mGeneration;
+    };
+
+    std::unordered_map<ResourceIdentifier, LoadState, ResourceIdentifierHash> mPendingLoads;
+    void InvalidatePendingLoad(const ResourceIdentifier& identifier);
+    std::shared_ptr<IResource> PublishResource(const PendingLoad& pending, std::shared_ptr<IResource> resource);
     std::mutex mMutex;
-    bool mAltAssetsEnabled = false;
+    std::atomic<bool> mAltAssetsEnabled = false;
     // Private information for which owner and archive are default.
     uintptr_t mDefaultCacheOwner = 0;
     std::shared_ptr<Archive> mDefaultCacheArchive = nullptr;
-    std::shared_ptr<ThreadPool> mThreadPool;
-    std::shared_ptr<Keystore> mKeystore;
-
-    std::shared_ptr<ThreadPool> GetThreadPool();
 };
 } // namespace Ship

@@ -4,6 +4,7 @@
 #include "spdlog/spdlog.h"
 
 #include "ship/resource/archive/Archive.h"
+#include "ship/resource/ResourceManager.h"
 #ifdef INCLUDE_MPQ_SUPPORT
 #include "ship/resource/archive/OtrArchive.h"
 #endif
@@ -15,7 +16,7 @@
 
 namespace Ship {
 ArchiveManager::ArchiveManager(std::shared_ptr<ResourceManager> resourceManager, std::shared_ptr<Keystore> keystore)
-    : Component("ArchiveManager"), mResourceManager(std::move(resourceManager)), mKeystore(std::move(keystore)) {
+    : Component("ArchiveManager"), mResourceManager(resourceManager), mKeystore(std::move(keystore)) {
 }
 
 void ArchiveManager::Init(const std::vector<std::string>& archivePaths) {
@@ -35,8 +36,11 @@ void ArchiveManager::Init(const std::vector<std::string>& archivePaths,
 }
 
 ArchiveManager::~ArchiveManager() {
-    SPDLOG_TRACE("destruct archive manager");
-    SetArchives(nullptr);
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct archive manager");
+    }
+    // A mount can still be used by another inventory or by a caller holding it.
+    // The archive itself closes its native handle when its last owner releases it.
 }
 
 std::shared_ptr<File> ArchiveManager::LoadFile(const std::string& filePath) {
@@ -48,12 +52,9 @@ std::shared_ptr<File> ArchiveManager::LoadFile(const std::string& filePath) {
 }
 
 std::shared_ptr<File> ArchiveManager::LoadFile(uint64_t hash) {
-    auto archive = mFileToArchive[hash];
-    if (archive == nullptr) {
-        return nullptr;
-    }
-
-    return archive->LoadFile(hash);
+    auto it = mFileToArchive.find(hash);
+    auto archive = it == mFileToArchive.end() ? nullptr : it->second;
+    return archive ? archive->LoadFile(hash) : nullptr;
 }
 
 bool ArchiveManager::HasFile(const std::string& filePath) {
@@ -65,7 +66,8 @@ bool ArchiveManager::HasFile(uint64_t hash) {
 }
 
 std::shared_ptr<Archive> ArchiveManager::GetArchiveFromFile(const std::string& filePath) {
-    return mFileToArchive[CRC64(filePath.c_str())];
+    const auto it = mFileToArchive.find(CRC64(filePath.c_str()));
+    return it == mFileToArchive.end() ? nullptr : it->second;
 }
 
 int32_t ArchiveManager::GetFilePriority(const ResourceIdentifier& identifier) {
@@ -264,20 +266,24 @@ std::shared_ptr<Archive> ArchiveManager::AddArchive(const std::string& archivePa
     SPDLOG_INFO("Reading archive: {}", path.string());
 
     if (StringHelper::IEquals(extension, ".o2r") || StringHelper::IEquals(extension, ".zip")) {
-        archive = dynamic_pointer_cast<Archive>(std::make_shared<O2rArchive>(archivePath, mResourceManager, mKeystore));
+        archive = std::make_shared<O2rArchive>(archivePath, nullptr, mKeystore);
 #ifdef INCLUDE_MPQ_SUPPORT
     } else if (StringHelper::IEquals(extension, ".otr") || StringHelper::IEquals(extension, ".mpq")) {
-        archive = dynamic_pointer_cast<Archive>(std::make_shared<OtrArchive>(archivePath, mResourceManager, mKeystore));
+        archive = std::make_shared<OtrArchive>(archivePath, nullptr, mKeystore);
 #endif
     } else if (StringHelper::IEquals(extension, "")) {
-        archive =
-            dynamic_pointer_cast<Archive>(std::make_shared<FolderArchive>(archivePath, mResourceManager, mKeystore));
+        archive = std::make_shared<FolderArchive>(archivePath, nullptr, mKeystore);
     } else {
         // Not recognized file extension, trying with o2r
         SPDLOG_WARN("File extension \"{}\" not recognized, trying to create an o2r archive.", extension);
-        archive = std::make_shared<O2rArchive>(archivePath, mResourceManager, mKeystore);
+        archive = std::make_shared<O2rArchive>(archivePath, nullptr, mKeystore);
     }
 
+    if (auto self = weak_from_this().lock()) {
+        archive->mArchiveManager = std::static_pointer_cast<ArchiveManager>(self);
+    } else if (auto manager = mResourceManager.lock()) {
+        archive->mArchiveManager = manager->GetArchiveManager();
+    }
     archive->Load();
     return AddArchive(archive);
 }

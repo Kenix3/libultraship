@@ -3,7 +3,6 @@
 #include "ship/resource/archive/OtrArchive.h"
 
 #include "ship/utils/filesystemtools/FileHelper.h"
-#include "ship/resource/ResourceManager.h"
 #include "ship/resource/archive/ArchiveManager.h"
 
 #include "spdlog/spdlog.h"
@@ -16,10 +15,14 @@ OtrArchive::OtrArchive(const std::string& archivePath, std::shared_ptr<ResourceM
 }
 
 OtrArchive::~OtrArchive() {
-    SPDLOG_TRACE("destruct otrarchive: {}", GetPath());
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct otrarchive: {}", GetPath());
+    }
+    Close();
 }
 
 std::shared_ptr<File> OtrArchive::LoadFile(const std::string& filePath) {
+    const std::lock_guard lock(mHandleMutex);
     if (mHandle == nullptr) {
         SPDLOG_TRACE("Failed to open file {} from mpq archive {}. Archive not open.", filePath, GetPath());
         return nullptr;
@@ -36,6 +39,7 @@ std::shared_ptr<File> OtrArchive::LoadFile(const std::string& filePath) {
     DWORD fileSize = SFileGetFileSize(fileHandle, 0);
     if (fileSize == 0) {
         SPDLOG_TRACE("({}) Failed to load file {}; filesize 0", GetLastError(), filePath, GetPath());
+        SFileCloseFile(fileHandle);
         return nullptr;
     }
     DWORD readBytes;
@@ -63,17 +67,22 @@ std::shared_ptr<File> OtrArchive::LoadFile(const std::string& filePath) {
 }
 
 std::shared_ptr<File> OtrArchive::LoadFile(uint64_t hash) {
-    const std::string& filePath = *mResourceManager->GetArchiveManager()->HashToString(hash);
-    return LoadFile(filePath);
+    return Archive::LoadFile(hash);
 }
 
 bool OtrArchive::Open() {
-    const bool opened = SFileOpenArchive(GetPath().c_str(), 0, MPQ_OPEN_READ_ONLY, &mHandle);
+    bool opened;
+    {
+        const std::lock_guard lock(mHandleMutex);
+        opened = SFileOpenArchive(GetPath().c_str(), 0, MPQ_OPEN_READ_ONLY, &mHandle);
+        if (!opened) {
+            mHandle = nullptr;
+        }
+    }
     if (opened) {
         SPDLOG_INFO("Opened mpq file \"{}\"", GetPath());
     } else {
         SPDLOG_ERROR("Failed to load mpq file \"{}\"", GetPath());
-        mHandle = nullptr;
         return false;
     }
 
@@ -97,12 +106,18 @@ bool OtrArchive::Open() {
 }
 
 bool OtrArchive::Close() {
-    bool closed = SFileCloseArchive(mHandle);
-    if (!closed) {
-        SPDLOG_ERROR("({}) Failed to close mpq {}", GetLastError(), mHandle);
+    const std::lock_guard lock(mHandleMutex);
+    if (!mHandle) {
+        return true;
     }
-
-    return closed;
+    if (!SFileCloseArchive(mHandle)) {
+        if (auto logger = spdlog::default_logger()) {
+            SPDLOG_LOGGER_ERROR(logger, "({}) Failed to close mpq {}", GetLastError(), mHandle);
+        }
+        return false;
+    }
+    mHandle = nullptr;
+    return true;
 }
 
 bool OtrArchive::WriteFile(const std::string& filename, const std::vector<uint8_t>& data) {

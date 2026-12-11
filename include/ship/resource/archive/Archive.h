@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <mutex>
+#include <optional>
 #include "ship/utils/binarytools/BinaryReader.h"
 
 namespace tinyxml2 {
@@ -19,6 +20,7 @@ class Keystore;
 struct File;
 struct ResourceInitData;
 class ResourceManager;
+class ArchiveManager;
 
 /**
  * @brief Metadata block embedded in an archive's manifest file.
@@ -200,10 +202,14 @@ class Archive : public std::enable_shared_from_this<Archive> {
     /** @brief Validates the manifest checksum and signature, setting mIsSigned / mIsChecksumValid. */
     void Validate();
 
-    std::shared_ptr<ResourceManager> mResourceManager;
+    std::optional<std::string> ResolveHash(uint64_t hash) const;
     std::shared_ptr<Keystore> mKeystore;
 
   private:
+    friend class ArchiveManager;
+    std::shared_ptr<ArchiveManager> GetArchiveManager() const;
+    const std::weak_ptr<ResourceManager> mResourceManager;
+    std::weak_ptr<ArchiveManager> mArchiveManager;
     bool mIsInitialized;
     bool mIsSigned;
     bool mIsChecksumValid;

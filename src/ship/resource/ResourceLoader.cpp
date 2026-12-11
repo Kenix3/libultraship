@@ -14,13 +14,13 @@
 namespace Ship {
 namespace {
 std::string ResolveIdentifierPath(const ResourceIdentifier& identifier,
-                                  const std::shared_ptr<ResourceManager>& resourceManager) {
+                                  const std::shared_ptr<ArchiveManager>& archives) {
     if (identifier.IsPath()) {
         return identifier.GetPath();
     }
 
-    if (resourceManager != nullptr && resourceManager->GetArchiveManager() != nullptr) {
-        const std::string* resolvedPath = resourceManager->GetArchiveManager()->HashToString(identifier.GetPathHash());
+    if (archives != nullptr) {
+        const std::string* resolvedPath = archives->HashToString(identifier.GetPathHash());
         if (resolvedPath != nullptr) {
             return *resolvedPath;
         }
@@ -29,19 +29,23 @@ std::string ResolveIdentifierPath(const ResourceIdentifier& identifier,
     return std::to_string(identifier.GetPathHash());
 }
 
-std::string DescribeIdentifier(const ResourceIdentifier& identifier,
-                               const std::shared_ptr<ResourceManager>& resourceManager) {
-    return ResolveIdentifierPath(identifier, resourceManager);
+std::string DescribeIdentifier(const ResourceIdentifier& identifier, const std::shared_ptr<ArchiveManager>& archives) {
+    return ResolveIdentifierPath(identifier, archives);
 }
 } // namespace
 
 ResourceLoader::ResourceLoader(std::shared_ptr<ResourceManager> resourceManager)
-    : mResourceManager(std::move(resourceManager)) {
+    : ResourceLoader(std::weak_ptr<ArchiveManager>(resourceManager ? resourceManager->GetArchiveManager() : nullptr)) {
+}
+
+ResourceLoader::ResourceLoader(std::weak_ptr<ArchiveManager> archives) : mArchives(std::move(archives)) {
     RegisterGlobalResourceFactories();
 }
 
 ResourceLoader::~ResourceLoader() {
-    SPDLOG_TRACE("destruct resource loader");
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct resource loader");
+    }
 }
 
 void ResourceLoader::RegisterGlobalResourceFactories() {
@@ -159,7 +163,7 @@ std::shared_ptr<tinyxml2::XMLDocument> ResourceLoader::CreateXMLReader(std::shar
     xmlReader->Parse(binaryReader->ReadCString().data());
     if (xmlReader->Error()) {
         SPDLOG_ERROR("Failed to parse XML file {}. Error: {}",
-                     DescribeIdentifier(initData->Identifier, mResourceManager), xmlReader->ErrorStr());
+                     DescribeIdentifier(initData->Identifier, mArchives.lock()), xmlReader->ErrorStr());
         return nullptr;
     }
 
@@ -181,10 +185,7 @@ std::shared_ptr<ResourceInitData> ResourceLoader::CreateDefaultResourceInitData(
 std::shared_ptr<ResourceInitData> ResourceLoader::ReadResourceInitData(const std::string& filePath,
                                                                        std::shared_ptr<File> metaFileToLoad) {
     auto initData = CreateDefaultResourceInitData();
-
-    auto resourceManager = mResourceManager;
-    if (resourceManager == nullptr) {
-        SPDLOG_ERROR("Failed to read resource init data for {}: no ResourceManager available", filePath);
+    if (!metaFileToLoad || !metaFileToLoad->Buffer) {
         return initData;
     }
 
@@ -207,7 +208,7 @@ std::shared_ptr<ResourceInitData> ResourceLoader::ReadResourceInitData(const std
         initData->Format = RESOURCE_FORMAT_XML;
     }
 
-    initData->Type = resourceManager->GetResourceLoader()->GetResourceType(parsed["type"]);
+    initData->Type = GetResourceType(parsed["type"]);
     initData->ResourceVersion = parsed["version"];
     initData->IsCustom = parsed.value("isCustom", false);
 
@@ -242,7 +243,7 @@ std::shared_ptr<IResource> ResourceLoader::LoadResource(const ResourceIdentifier
                                                         std::shared_ptr<ResourceInitData> initData) {
     bool legacyInitData = false;
     if (initData == nullptr && fileToLoad != nullptr) {
-        initData = ReadResourceInitDataLegacy(ResolveIdentifierPath(identifier, mResourceManager), fileToLoad);
+        initData = ReadResourceInitDataLegacy(ResolveIdentifierPath(identifier, mArchives.lock()), fileToLoad);
         legacyInitData = true;
     }
 
@@ -266,7 +267,7 @@ std::shared_ptr<IResource> ResourceLoader::LoadResource(const ResourceIdentifier
 
     if (fileToLoad == nullptr) {
         SPDLOG_ERROR("Failed to load file for resource {}.",
-                     DescribeIdentifier(initData->Identifier, mResourceManager));
+                     DescribeIdentifier(initData->Identifier, mArchives.lock()));
         return nullptr;
     }
 
@@ -285,7 +286,7 @@ std::shared_ptr<IResource> ResourceLoader::LoadResource(const ResourceIdentifier
     auto factory = GetFactory(initData->Format, initData->Type, initData->ResourceVersion);
     if (factory == nullptr) {
         SPDLOG_ERROR("LoadResource failed to find factory for resource {}",
-                     DescribeIdentifier(initData->Identifier, mResourceManager));
+                     DescribeIdentifier(initData->Identifier, mArchives.lock()));
         return nullptr;
     }
 
@@ -298,7 +299,8 @@ std::shared_ptr<IResource> ResourceLoader::LoadResource(std::string filePath, st
 }
 
 uint32_t ResourceLoader::GetResourceType(const std::string& type) {
-    return mResourceTypes.contains(type) ? mResourceTypes[type] : static_cast<uint32_t>(ResourceType::None);
+    const auto entry = mResourceTypes.find(type);
+    return entry == mResourceTypes.end() ? static_cast<uint32_t>(ResourceType::None) : entry->second;
 }
 
 std::shared_ptr<ResourceInitData>
@@ -356,12 +358,10 @@ ResourceLoader::ReadResourceInitDataXml(const std::string& filePath, std::shared
     resourceInitData->Format = RESOURCE_FORMAT_XML;
 
     auto root = document->FirstChildElement();
-    auto resourceManager = mResourceManager;
-    if (resourceManager == nullptr) {
-        SPDLOG_ERROR("Error reading OTR header from XML: No ResourceManager for file {}", filePath);
+    if (!root) {
         return resourceInitData;
     }
-    resourceInitData->Type = resourceManager->GetResourceLoader()->GetResourceType(root->Name());
+    resourceInitData->Type = GetResourceType(root->Name());
     resourceInitData->ResourceVersion = root->IntAttribute("Version");
 
     return resourceInitData;

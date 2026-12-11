@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <thread>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include "ship/utils/StringHelper.h"
 #include "ship/utils/Utils.h"
 #include "ship/config/ConsoleVariable.h"
 #include "ship/security/Keystore.h"
 #include "ship/thread/ThreadPool.h"
+#include "ship/thread/OffPoolFinalizer.h"
 
 namespace Ship {
 
@@ -23,57 +26,503 @@ ResourceManager::ResourceManager(std::shared_ptr<ThreadPool> threadPool, std::sh
     : Component("ResourceManager"), mThreadPool(std::move(threadPool)), mKeystore(std::move(keystore)) {
 }
 
+namespace {
+thread_local const void* sCurrentDisposalLane = nullptr;
+
+template <typename Result> std::shared_future<Result> ReadyFuture(Result result = {}) {
+    std::promise<Result> promise;
+    promise.set_value(std::move(result));
+    return promise.get_future().share();
+}
+
+bool HasOtrSignature(const char* name) {
+    return strncmp(name, "__OTR__", 7) == 0;
+}
+
+ResourceIdentifier NormalizeLoadRequest(ResourceIdentifier identifier, std::shared_ptr<ResourceInitData>& initData) {
+    while (identifier.IsPath() && HasOtrSignature(identifier.GetPath().c_str())) {
+        identifier.SetPath(identifier.GetPath().substr(7));
+        // The signed-path LoadResource/Async overload has always used file metadata.
+        initData.reset();
+    }
+    return identifier;
+}
+} // namespace
+
+thread_local ResourceManager::Operation* ResourceManager::Operation::sCurrent = nullptr;
+
+ResourceManager::Operation::Operation(ResourceManager& manager) {
+    const std::lock_guard lock(manager.mState->Mutex);
+    if (manager.mState->Phase == Lifecycle::Open) {
+        BeginLocked(manager, manager.weak_from_this().lock());
+    }
+}
+
+ResourceManager::Operation::Operation(LifecycleState& state, const std::weak_ptr<Component>& owner, size_t jobId) {
+    const std::lock_guard lock(state.Mutex);
+    const auto job = state.PendingJobs.find(jobId);
+    if (state.Phase != Lifecycle::Open || job == state.PendingJobs.end()) {
+        return;
+    }
+    if (auto component = owner.lock()) {
+        auto& manager = static_cast<ResourceManager&>(*component);
+        mJob = std::move(job->second);
+        state.PendingJobs.erase(job);
+        BeginLocked(manager, std::move(component));
+    }
+}
+
+void ResourceManager::Operation::BeginLocked(ResourceManager& manager, std::shared_ptr<Component> owner) {
+    ++manager.mState->ActiveOperations;
+    ++manager.mState->LiveLeases;
+    Deps = manager.mDependencies;
+    mKeepAlive = std::move(owner);
+    mManager = &manager;
+    mPrevious = std::exchange(sCurrent, this);
+}
+
+ResourceManager::Operation::~Operation() {
+    if (!mManager) {
+        return;
+    }
+    // A job payload can run destructors that call this manager again.
+    mJob = {};
+    sCurrent = mPrevious;
+    auto state = mManager->mState;
+    mManager->FinishOperation();
+    Deps = {};
+    mKeepAlive.reset();
+
+    // Context's owner can proceed once the lease has released both the snapshots and
+    // the manager. The state remains live even if resetting the owner destroyed it.
+    const std::lock_guard lock(state->Mutex);
+    if (--state->LiveLeases == 0) {
+        state->Retired.notify_all();
+    }
+}
+
+ResourceManager::Operation::operator bool() const {
+    return mManager != nullptr;
+}
+
+bool ResourceManager::Operation::HasCurrent() {
+    return sCurrent != nullptr;
+}
+
+bool ResourceManager::Operation::IsCurrent(const ResourceManager& manager) {
+    for (auto* operation = sCurrent; operation != nullptr; operation = operation->mPrevious) {
+        if (operation->mManager == &manager) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ResourceManager::Operation::Run() {
+    mJob->Job(mManager, Deps);
+}
+
+bool ResourceManager::IsOnExecutor() const {
+    return mThreadPool && BS::this_thread::get_pool() == mThreadPool->Get().get();
+}
+
+bool ResourceManager::ShouldLoadInline() const {
+    return !mThreadPool || IsOnExecutor() || Operation::HasCurrent();
+}
+
+bool ResourceManager::BeginFinalizationLocked() {
+    if (mState->Phase != Lifecycle::Draining || mState->ActiveOperations != 0) {
+        return false;
+    }
+    mState->Phase = Lifecycle::Finalizing;
+    mState->ShutdownThread = std::this_thread::get_id();
+    return true;
+}
+
+void ResourceManager::FinishOperation() {
+    std::unique_lock lock(mState->Mutex);
+    --mState->ActiveOperations;
+    if (BeginFinalizationLocked()) {
+        lock.unlock();
+        FinishShutdown();
+    }
+}
+
+void ResourceManager::FinishShutdown() {
+    // Keep admission closed while destroying the entries. Their destructors can reenter
+    // the manager, so hold neither the cache lock nor the lifecycle lock here.
+    {
+        Cache retired;
+        {
+            const std::lock_guard lock(mMutex);
+            retired.swap(mResourceCache);
+        }
+    }
+    {
+        const std::lock_guard lock(mState->Mutex);
+        mState->ShutdownThread = {};
+        mState->Phase = Lifecycle::Closed;
+        mState->Retired.notify_all();
+    }
+    StopDisposalLane(mState->Disposals);
+}
+
+bool ResourceManager::Shutdown() {
+    // Clearing the cache can release a resource's last strong reference back to us.
+    const auto owner = weak_from_this().lock();
+    return ShutdownImpl(true);
+}
+
+ResourceManager::ContextShutdownBatch::ContextShutdownBatch(std::vector<std::shared_ptr<LifecycleState>> states)
+    : mStates(std::move(states)), mArmed(true) {
+}
+
+ResourceManager::ContextShutdownBatch::ContextShutdownBatch(ContextShutdownBatch&& other) noexcept
+    : mStates(std::move(other.mStates)), mArmed(std::exchange(other.mArmed, false)) {
+}
+
+ResourceManager::ContextShutdownBatch::~ContextShutdownBatch() {
+    // Releasing an incomplete batch could let one manager finalize while later
+    // managers remain open. Context teardown is fail-stop on that invariant.
+    if (mArmed) {
+        std::terminate();
+    }
+}
+
+void ResourceManager::ContextShutdownBatch::Release() noexcept {
+    if (!mArmed) {
+        return;
+    }
+    for (const auto& state : mStates) {
+        const std::lock_guard lock(state->Mutex);
+        if (--state->DrainDeferrals == 0) {
+            state->Retired.notify_all();
+        }
+    }
+    mArmed = false;
+}
+
+ResourceManager::ContextShutdownBatch
+ResourceManager::ClaimContextShutdown(const std::vector<std::shared_ptr<ResourceManager>>& managers) {
+    std::vector<std::shared_ptr<LifecycleState>> states;
+    states.reserve(managers.size());
+    for (const auto& manager : managers) {
+        states.push_back(manager->mState);
+    }
+    std::sort(states.begin(), states.end(), [](const auto& lhs, const auto& rhs) {
+        return std::less<const LifecycleState*>{}(lhs.get(), rhs.get());
+    });
+    states.erase(std::unique(states.begin(), states.end()), states.end());
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(states.size());
+    for (const auto& state : states) {
+        locks.emplace_back(state->Mutex);
+    }
+
+    for (const auto& manager : managers) {
+        const auto& state = manager->mState;
+        if (Operation::IsCurrent(*manager) || sCurrentDisposalLane == state->Disposals.get() ||
+            (state->Phase == Lifecycle::Finalizing && state->ShutdownThread == std::this_thread::get_id())) {
+            std::terminate();
+        }
+    }
+
+    std::vector<std::shared_ptr<LifecycleState>> claimed;
+    claimed.reserve(states.size());
+    for (const auto& state : states) {
+        if (state->Phase == Lifecycle::Open || state->Phase == Lifecycle::AdmissionClosed) {
+            claimed.push_back(state);
+        }
+    }
+    for (const auto& state : claimed) {
+        ++state->DrainDeferrals;
+    }
+    return ContextShutdownBatch(std::move(claimed));
+}
+
+void ResourceManager::CloseForContext(const std::vector<std::shared_ptr<ResourceManager>>& managers) {
+    auto batch = ClaimContextShutdown(managers);
+    for (const auto& manager : managers) {
+        manager->CloseAdmissionAndCancelQueued();
+    }
+    batch.Release();
+}
+
+void ResourceManager::CloseAdmissionAndCancelQueued() noexcept {
+    const std::lock_guard lock(mState->Mutex);
+    CloseAdmissionAndCancelQueuedLocked();
+}
+
+void ResourceManager::CloseAdmissionAndCancelQueuedLocked() noexcept {
+    if (mState->Phase != Lifecycle::Open) {
+        return;
+    }
+    mState->Phase = Lifecycle::AdmissionClosed;
+    decltype(mState->PendingJobs) pending;
+    pending.swap(mState->PendingJobs);
+    // Complete every cancelled promise, then hand the already-allocated
+    // payload nodes to this manager's lane. Enqueue performs no allocation,
+    // and payload destruction never runs under either lifecycle or lane lock.
+    // Finalization is deliberately a later phase: Context first closes every
+    // directly owned manager so one manager cannot wait on another's queue.
+    for (auto& [id, node] : pending) {
+        node->Job(nullptr, {});
+        EnqueueDisposalLocked(*mState, std::move(node));
+    }
+}
+
+bool ResourceManager::ShutdownImpl(bool waitForLeaseOwners) {
+    const bool canWait = !IsOnExecutor() && !Operation::IsCurrent(*this) && !Detail::IsOffPoolFinalizerThread();
+    CloseAdmissionAndCancelQueued();
+    std::unique_lock lock(mState->Mutex);
+    const auto retired = [this, waitForLeaseOwners] {
+        return mState->Phase == Lifecycle::Closed && (!waitForLeaseOwners || mState->LiveLeases == 0);
+    };
+    for (;;) {
+        if (mState->Phase == Lifecycle::AdmissionClosed && mState->DrainDeferrals == 0) {
+            mState->Phase = Lifecycle::Draining;
+        }
+        if (BeginFinalizationLocked()) {
+            lock.unlock();
+            FinishShutdown();
+            lock.lock();
+        }
+        if (retired()) {
+            return true;
+        }
+        if (!canWait || mState->ShutdownThread == std::this_thread::get_id()) {
+            return false;
+        }
+        ++mState->ShutdownWaiters;
+        mState->Retired.notify_all();
+        mState->Retired.wait(lock, [&] {
+            return retired() || (mState->Phase == Lifecycle::AdmissionClosed && mState->DrainDeferrals == 0);
+        });
+        --mState->ShutdownWaiters;
+    }
+}
+
+bool ResourceManager::StartDisposalLane() {
+    auto lane = mState->Disposals;
+    try {
+        std::call_once(lane->Start,
+                       [lane] { Detail::RunOffPoolWorker([lane] { ResourceManager::RunDisposalLane(lane); }); });
+    } catch (...) { return false; }
+    return true;
+}
+
+void ResourceManager::RunDisposalLane(const std::shared_ptr<DisposalLane>& lane) {
+    const auto* previous = std::exchange(sCurrentDisposalLane, lane.get());
+    std::unique_lock lock(lane->Mutex);
+    for (;;) {
+        lane->Changed.wait(lock, [&] { return lane->Stopping || lane->Head != nullptr; });
+        if (lane->Head == nullptr) {
+            break;
+        }
+        auto* node = lane->Head;
+        lane->Head = node->Next;
+        if (lane->Head == nullptr) {
+            lane->Tail = nullptr;
+        }
+        lock.unlock();
+        node->Job = {};
+        delete node;
+        lock.lock();
+        --lane->Pending;
+        lane->Changed.notify_all();
+    }
+    sCurrentDisposalLane = previous;
+}
+
+void ResourceManager::EnqueueDisposalLocked(LifecycleState& state, std::unique_ptr<PendingJobNode> node) noexcept {
+    auto lane = state.Disposals;
+    auto* raw = node.release();
+    raw->Next = nullptr;
+    const std::lock_guard lock(lane->Mutex);
+    if (lane->Tail != nullptr) {
+        lane->Tail->Next = raw;
+    } else {
+        lane->Head = raw;
+    }
+    lane->Tail = raw;
+    ++lane->Pending;
+    lane->Changed.notify_one();
+}
+
+void ResourceManager::StopDisposalLane(const std::shared_ptr<DisposalLane>& lane) noexcept {
+    const std::lock_guard lock(lane->Mutex);
+    lane->Stopping = true;
+    lane->Changed.notify_all();
+}
+
+bool ResourceManager::WaitForDeferredDisposals() {
+    auto lane = mState->Disposals;
+    if (sCurrentDisposalLane == lane.get()) {
+        return false;
+    }
+    std::unique_lock lock(lane->Mutex);
+    ++lane->Waiters;
+    lane->Changed.notify_all();
+    lane->Changed.wait(lock, [&] { return lane->Pending == 0; });
+    --lane->Waiters;
+    return true;
+}
+
+ResourceManager::QueueStub::~QueueStub() {
+    auto state = State.lock();
+    if (!state) {
+        return;
+    }
+    std::unique_lock lock(state->Mutex);
+    auto job = state->PendingJobs.extract(Id);
+    if (job.empty()) {
+        return;
+    }
+    // Publish cancellation before a concurrent Shutdown can observe the entry
+    // missing. The null path only completes the promise. Capture destruction
+    // can run caller code, so reserve its off-pool disposal before releasing
+    // the lifecycle lock. Context's teardown fence must not miss this handoff.
+    auto node = std::move(job.mapped());
+    node->Job(nullptr, {});
+    ResourceManager::EnqueueDisposalLocked(*state, std::move(node));
+    lock.unlock();
+}
+
+bool ResourceManager::QueueJob(PendingJob& job, BS::priority_t priority) {
+    auto owner = weak_from_this();
+    auto executor = mThreadPool ? mThreadPool->Get() : nullptr;
+    if (!executor || owner.expired()) {
+        return false;
+    }
+    {
+        const std::lock_guard lock(mState->Mutex);
+        if (mState->Phase != Lifecycle::Open) {
+            return false;
+        }
+    }
+    auto node = std::make_unique<PendingJobNode>();
+    if (!StartDisposalLane()) {
+        return false;
+    }
+    auto stub = std::make_shared<QueueStub>();
+    {
+        const std::lock_guard lock(mState->Mutex);
+        if (mState->Phase != Lifecycle::Open) {
+            return false;
+        }
+        const auto id = mState->NextJobId++;
+        auto [pending, inserted] = mState->PendingJobs.try_emplace(id);
+        if (!inserted) {
+            return false;
+        }
+        // All throwing map allocation and rehash work finished while the
+        // caller still owned its payload. These ownership changes are
+        // no-throw, and the newly inserted mapped value is known empty.
+        pending->second = std::move(node);
+        pending->second->Job.swap(job);
+        stub->Id = id;
+        stub->State = mState;
+    }
+    // Shutdown can cancel the registry entry while an insertion waits on BS.
+    // If a resource callback owns an outer lease, hand off the insertion itself
+    // so the callback can return while a purge destructor holds the BS mutex.
+    auto submit = [executor = std::move(executor), owner, stub = std::move(stub), priority]() mutable {
+        executor->detach_task(
+            [stub = std::move(stub), owner] {
+                if (auto state = stub->State.lock()) {
+                    Operation operation(*state, owner, stub->Id);
+                    if (operation) {
+                        operation.Run();
+                    }
+                }
+            },
+            priority);
+    };
+    if (Operation::HasCurrent()) {
+        mThreadPool->SubmitOffPool(std::move(submit));
+    } else {
+        submit();
+    }
+    return true;
+}
+
+template <typename Work> auto ResourceManager::Submit(Work work, BS::priority_t priority) {
+    using Result = std::invoke_result_t<Work, ResourceManager&, const Dependencies&>;
+    auto promise = std::make_shared<std::promise<Result>>();
+    auto future = promise->get_future().share();
+    PendingJob job = [promise, work = std::move(work)](ResourceManager* manager, const Dependencies& deps) {
+        try {
+            if constexpr (std::is_void_v<Result>) {
+                if (manager) {
+                    work(*manager, deps);
+                }
+                promise->set_value();
+            } else {
+                promise->set_value(manager ? work(*manager, deps) : Result{});
+            }
+        } catch (...) { promise->set_exception(std::current_exception()); }
+    };
+    if (!QueueJob(job, priority)) {
+        job(nullptr, {});
+    }
+    return future;
+}
+
 void ResourceManager::OnInit(const nlohmann::json& initArgs) {
+    Operation operation(*this);
+    if (!operation) {
+        throw std::runtime_error("Cannot initialize a retired ResourceManager");
+    }
     auto archivePaths = initArgs.value("archivePaths", std::vector<std::string>{});
     auto hashesVec = initArgs.value("validHashes", std::vector<uint32_t>{});
     std::unordered_set<uint32_t> validHashes(hashesVec.begin(), hashesVec.end());
 
-    mResourceLoader =
-        std::make_shared<ResourceLoader>(std::dynamic_pointer_cast<ResourceManager>(GetSharedComponent()));
-    mArchiveManager =
-        std::make_shared<ArchiveManager>(std::dynamic_pointer_cast<ResourceManager>(GetSharedComponent()), mKeystore);
-    GetArchiveManager()->Init(archivePaths, validHashes);
-
-    if (!mArchiveManager->IsInitialized()) {
-        // Nothing ever unpauses the thread pool since nothing will ever try to load the archive again.
-        auto tpc = GetThreadPool();
-        if (tpc) {
-            tpc->Pause();
-        }
+    auto archives = std::make_shared<ArchiveManager>(nullptr, mKeystore);
+    auto loader = std::shared_ptr<ResourceLoader>(new ResourceLoader(std::weak_ptr<ArchiveManager>(archives)));
+    archives->Init(archivePaths, validHashes);
+    if (!archives->IsInitialized()) {
         throw std::runtime_error("Failed to initialize ArchiveManager");
     }
+
+    const std::lock_guard lock(mState->Mutex);
+    mDependencies = { std::move(archives), std::move(loader) };
 }
 
 ResourceManager::~ResourceManager() {
+    // A lease releasing the last owner may enter this destructor. Its work and
+    // dependencies have already retired, so do not wait for that lease's return.
+    ShutdownImpl(false);
     // Guard against logging after the Logger component (and spdlog) has shut down
     // during Context teardown.
-    if (spdlog::default_logger()) {
-        SPDLOG_INFO("destruct ResourceManager");
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_INFO(logger, "destruct ResourceManager");
     }
 }
 
 std::shared_ptr<File> ResourceManager::LoadFileProcess(const std::string& filePath) {
-    auto file = mArchiveManager->LoadFile(filePath);
-    if (file != nullptr) {
-        SPDLOG_TRACE("Loaded File {} on ResourceManager", filePath);
-    } else {
-        SPDLOG_TRACE("Could not load File {} in ResourceManager", filePath);
-    }
-    return file;
+    return LoadFileProcess(ResourceIdentifier(filePath, mDefaultCacheOwner, mDefaultCacheArchive));
+}
+
+std::shared_ptr<File> ResourceManager::LoadFileProcess(uint64_t hash) {
+    return LoadFileProcess(ResourceIdentifier(hash, mDefaultCacheOwner, mDefaultCacheArchive));
 }
 
 std::shared_ptr<File> ResourceManager::LoadFileProcess(const ResourceIdentifier& identifier) {
-    if (identifier.GetParent() == nullptr) {
-        if (identifier.IsPath()) {
-            return LoadFileProcess(identifier.GetPath());
-        }
+    Operation operation(*this);
+    return operation ? LoadFile(operation.Deps, identifier) : nullptr;
+}
 
-        return LoadFileProcess(identifier.GetPathHash());
-    }
-
+std::shared_ptr<File> ResourceManager::LoadFile(const Dependencies& deps, const ResourceIdentifier& identifier) {
     auto archive = identifier.GetParent();
-    std::shared_ptr<File> file =
-        identifier.IsPath() ? archive->LoadFile(identifier.GetPath()) : archive->LoadFile(identifier.GetPathHash());
+    std::shared_ptr<File> file;
+    if (archive) {
+        file =
+            identifier.IsPath() ? archive->LoadFile(identifier.GetPath()) : archive->LoadFile(identifier.GetPathHash());
+    } else if (deps.Archives) {
+        file = identifier.IsPath() ? deps.Archives->LoadFile(identifier.GetPath())
+                                   : deps.Archives->LoadFile(identifier.GetPathHash());
+    }
 
     if (file != nullptr) {
         if (identifier.IsPath()) {
@@ -91,29 +540,28 @@ std::shared_ptr<File> ResourceManager::LoadFileProcess(const ResourceIdentifier&
     return file;
 }
 
-std::shared_ptr<File> ResourceManager::LoadFileProcess(uint64_t hash) {
-    auto file = mArchiveManager->LoadFile(hash);
-    if (file != nullptr) {
-        SPDLOG_TRACE("Loaded File {} on ResourceManager", hash);
-    } else {
-        SPDLOG_TRACE("Could not load File {} in ResourceManager", hash);
-    }
-    return file;
+std::shared_ptr<ResourceInitData> ResourceManager::ResolveMetaAlias(const ResourceIdentifier& identifier) {
+    Operation operation(*this);
+    return operation ? ResolveMetaAlias(operation.Deps, identifier) : nullptr;
 }
 
-std::shared_ptr<ResourceInitData> ResourceManager::ResolveMetaAlias(const ResourceIdentifier& identifier) {
+std::shared_ptr<ResourceInitData> ResourceManager::ResolveMetaAlias(const Dependencies& deps,
+                                                                    const ResourceIdentifier& identifier) {
+    if (!deps.Archives || !deps.Loader) {
+        return nullptr;
+    }
     const std::string* basePath =
-        identifier.IsPath() ? &identifier.GetPath() : mArchiveManager->HashToString(identifier.GetPathHash());
+        identifier.IsPath() ? &identifier.GetPath() : deps.Archives->HashToString(identifier.GetPathHash());
     if (basePath == nullptr || basePath->empty()) {
         return nullptr;
     }
 
-    auto metaFile = LoadFileProcess({ *basePath + ".meta", identifier.GetOwner(), identifier.GetParent() });
+    auto metaFile = LoadFile(deps, { *basePath + ".meta", identifier.GetOwner(), identifier.GetParent() });
     if (metaFile == nullptr) {
         return nullptr;
     }
 
-    auto metaInitData = GetResourceLoader()->ReadResourceInitData(*basePath, metaFile);
+    auto metaInitData = deps.Loader->ReadResourceInitData(*basePath, metaFile);
 
     auto targetIdentifier = metaInitData->Identifier;
     targetIdentifier.SetOwner(identifier.GetOwner());
@@ -122,8 +570,8 @@ std::shared_ptr<ResourceInitData> ResourceManager::ResolveMetaAlias(const Resour
     // Both candidates are ranked by the archive holding them, and the higher one loads. A tie
     // means one archive supplies both, and there its `.meta` is the more specific instruction.
     // Nothing at the requested path reports -1, so any reachable target outranks it.
-    const int32_t targetPriority = mArchiveManager->GetFilePriority(targetIdentifier);
-    const int32_t basePriority = mArchiveManager->GetFilePriority(identifier);
+    const int32_t targetPriority = deps.Archives->GetFilePriority(targetIdentifier);
+    const int32_t basePriority = deps.Archives->GetFilePriority(identifier);
     if (targetPriority < basePriority) {
         SPDLOG_TRACE("Alias {} -> {} not taken: target ranks {} against {} at the requested path", *basePath,
                      targetIdentifier.GetPath(), targetPriority, basePriority);
@@ -133,8 +581,62 @@ std::shared_ptr<ResourceInitData> ResourceManager::ResolveMetaAlias(const Resour
     return metaInitData;
 }
 
+ResourceManager::PendingLoad::PendingLoad(ResourceManager& manager, const ResourceIdentifier& identifier)
+    : mManager(manager), mIdentifier(identifier) {
+    const std::lock_guard<std::mutex> lock(mManager.mMutex);
+    auto& state = mManager.mPendingLoads[mIdentifier];
+    ++state.active;
+    mGeneration = state.generation;
+}
+
+ResourceManager::PendingLoad::~PendingLoad() {
+    const std::lock_guard<std::mutex> lock(mManager.mMutex);
+    auto state = mManager.mPendingLoads.find(mIdentifier);
+    if (--state->second.active == 0) {
+        mManager.mPendingLoads.erase(state);
+    }
+}
+
+// The caller holds the cache mutex, so invalidation and the cache change are atomic.
+void ResourceManager::InvalidatePendingLoad(const ResourceIdentifier& identifier) {
+    if (auto it = mPendingLoads.find(identifier); it != mPendingLoads.end()) {
+        ++it->second.generation;
+    }
+}
+
+std::shared_ptr<IResource> ResourceManager::PublishResource(const PendingLoad& pending,
+                                                            std::shared_ptr<IResource> resource) {
+    const auto& identifier = pending.Identifier();
+    CacheEntry displaced = ResourceLoadError::NotCached;
+    {
+        const std::lock_guard<std::mutex> lock(mMutex);
+        const auto current = mResourceCache.find(identifier);
+        if (current != mResourceCache.end()) {
+            if (auto winner = GetCachedResource(current->second)) {
+                return winner;
+            }
+        }
+        if (pending.Generation() != mPendingLoads.at(identifier).generation) {
+            return nullptr;
+        }
+
+        // Move the old entry out before replacement. Its destructor may re-enter the cache.
+        auto& entry = mResourceCache[identifier];
+        displaced = std::move(entry);
+        entry = resource ? CacheEntry(resource) : CacheEntry(ResourceLoadError::NotFound);
+    }
+    return resource;
+}
+
 std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceIdentifier& identifier, bool loadExact,
                                                                 std::shared_ptr<ResourceInitData> initData) {
+    Operation operation(*this);
+    return operation ? LoadResourceImpl(operation.Deps, identifier, loadExact, std::move(initData)) : nullptr;
+}
+
+std::shared_ptr<IResource> ResourceManager::LoadResourceImpl(const Dependencies& deps,
+                                                             const ResourceIdentifier& identifier, bool loadExact,
+                                                             std::shared_ptr<ResourceInitData> initData) {
     if (initData != nullptr) {
         initData->Identifier = identifier;
     }
@@ -142,7 +644,7 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
     // Check for and remove the OTR signature
     if (identifier.IsPath() && OtrSignatureCheck(identifier.GetPath().c_str())) {
         const auto newFilePath = identifier.GetPath().substr(7);
-        return LoadResourceProcess({ newFilePath, identifier.GetOwner(), identifier.GetParent() }, false, initData);
+        return LoadResourceImpl(deps, { newFilePath, identifier.GetOwner(), identifier.GetParent() }, false, initData);
     }
 
     // Cache the starts_with check to avoid repeated string comparisons
@@ -154,8 +656,8 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
     if (shouldCheckAlt) {
         std::string altPath = IResource::gAltAssetPrefix;
         altPath += identifier.GetPath();
-        auto altResource = LoadResourceProcess({ std::move(altPath), identifier.GetOwner(), identifier.GetParent() },
-                                               loadExact, initData);
+        auto altResource = LoadResourceImpl(deps, { std::move(altPath), identifier.GetOwner(), identifier.GetParent() },
+                                            loadExact, initData);
 
         if (altResource != nullptr) {
             return altResource;
@@ -188,11 +690,18 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
         }
     }
 
+    if (!deps.Loader) {
+        return nullptr;
+    }
+
+    const PendingLoad pending(*this, identifier);
+    const auto& key = pending.Identifier();
+
     // A `.meta` beside this path can name a different file to load in its place
     std::shared_ptr<File> file = nullptr;
     if (initData == nullptr) {
-        if (auto metaInitData = ResolveMetaAlias(identifier)) {
-            file = LoadFileProcess(metaInitData->Identifier);
+        if (auto metaInitData = ResolveMetaAlias(deps, key)) {
+            file = LoadFile(deps, metaInitData->Identifier);
             if (file != nullptr) {
                 initData = metaInitData;
             }
@@ -201,55 +710,31 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
 
     // Get the file from the OTR
     if (file == nullptr) {
-        file = LoadFileProcess(identifier);
+        file = LoadFile(deps, key);
     }
 
     if (file == nullptr) {
-        if (identifier.IsPath()) {
-            SPDLOG_TRACE("Failed to load resource file at path {}", identifier.GetPath());
+        if (key.IsPath()) {
+            SPDLOG_TRACE("Failed to load resource file at path {}", key.GetPath());
         } else {
-            SPDLOG_TRACE("Failed to load resource file at hash {}", identifier.GetPathHash());
+            SPDLOG_TRACE("Failed to load resource file at hash {}", key.GetPathHash());
         }
-        const std::lock_guard<std::mutex> lock(mMutex);
-        mResourceCache[identifier] = ResourceLoadError::NotFound;
-        return nullptr;
+        return PublishResource(pending, nullptr);
     }
 
-    // Transform the raw data into a resource
-    auto resource = GetResourceLoader()->LoadResource(identifier, file, initData);
-
-    // Another thread could have loaded the resource while we were processing, so we want to check before setting to
-    // the cache.
-    cachedResource = GetCachedResource(identifier, true);
-
-    {
-        const std::lock_guard<std::mutex> lock(mMutex);
-
-        if (cachedResource != nullptr) {
-            // If another thread has already loaded this resource, discard the work we already did and return from
-            // cache.
-            resource = cachedResource;
-        }
-
-        // Set the cache to the loaded resource
-        if (resource != nullptr) {
-            mResourceCache[identifier] = resource;
-        } else {
-            mResourceCache[identifier] = ResourceLoadError::NotFound;
-        }
-    }
+    auto resource = PublishResource(pending, deps.Loader->LoadResource(key, file, initData));
 
     if (resource != nullptr) {
-        if (identifier.IsPath()) {
-            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", identifier.GetPath());
+        if (key.IsPath()) {
+            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", key.GetPath());
         } else {
-            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", identifier.GetPathHash());
+            SPDLOG_TRACE("Loaded Resource {} on ResourceManager", key.GetPathHash());
         }
     } else {
-        if (identifier.IsPath()) {
-            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", identifier.GetPath());
+        if (key.IsPath()) {
+            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", key.GetPath());
         } else {
-            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", identifier.GetPathHash());
+            SPDLOG_TRACE("Resource load FAILED {} on ResourceManager", key.GetPathHash());
         }
     }
 
@@ -258,29 +743,26 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
 
 std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const std::string& filePath, bool loadExact,
                                                                 std::shared_ptr<ResourceInitData> initData) {
-    return LoadResourceProcess({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, initData);
+    return LoadResourceProcess({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, std::move(initData));
 }
 
 std::shared_future<std::shared_ptr<IResource>>
 ResourceManager::LoadResourceAsync(const ResourceIdentifier& identifier, bool loadExact, BS::priority_t priority,
                                    std::shared_ptr<ResourceInitData> initData) {
-    // Check for and remove the OTR signature
-    if (identifier.IsPath() && OtrSignatureCheck(identifier.GetPath().c_str())) {
-        auto newFilePath = identifier.GetPath().substr(7);
-        return LoadResourceAsync({ newFilePath, identifier.GetOwner(), identifier.GetParent() }, loadExact, priority);
+    auto request = NormalizeLoadRequest(identifier, initData);
+    {
+        Operation operation(*this);
+        if (!operation) {
+            return ReadyFuture<std::shared_ptr<IResource>>();
+        }
+        if (auto cached = GetCachedResource(CheckCache(request, loadExact))) {
+            return ReadyFuture(std::move(cached));
+        }
     }
-
-    // Check the cache before queueing the job.
-    auto cacheCheck = GetCachedResource(identifier, loadExact);
-    if (cacheCheck) {
-        auto promise = std::make_shared<std::promise<std::shared_ptr<IResource>>>();
-        promise->set_value(cacheCheck);
-        return promise->get_future().share();
-    }
-
-    return GetThreadPool()->Get()->submit_task(
-        [this, identifier, loadExact, initData]() -> std::shared_ptr<IResource> {
-            return LoadResourceProcess(identifier, loadExact, initData);
+    return Submit(
+        [request = std::move(request), loadExact, initData = std::move(initData)](ResourceManager& manager,
+                                                                                  const Dependencies& deps) {
+            return manager.LoadResourceImpl(deps, request, loadExact, initData);
         },
         priority);
 }
@@ -288,12 +770,27 @@ ResourceManager::LoadResourceAsync(const ResourceIdentifier& identifier, bool lo
 std::shared_future<std::shared_ptr<IResource>>
 ResourceManager::LoadResourceAsync(const std::string& filePath, bool loadExact, BS::priority_t priority,
                                    std::shared_ptr<ResourceInitData> initData) {
-    return LoadResourceAsync({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, priority, initData);
+    return LoadResourceAsync({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, priority,
+                             std::move(initData));
 }
 
 std::shared_ptr<IResource> ResourceManager::LoadResource(const ResourceIdentifier& identifier, bool loadExact,
                                                          std::shared_ptr<ResourceInitData> initData) {
-    auto resource = LoadResourceAsync(identifier, loadExact, BS::pr::highest, initData).get();
+    if (!ShouldLoadInline()) {
+        return LoadResourceAsync(identifier, loadExact, BS::pr::highest, std::move(initData)).get();
+    }
+    Operation operation(*this);
+    return operation ? LoadResourceInline(operation.Deps, identifier, loadExact, std::move(initData)) : nullptr;
+}
+
+std::shared_ptr<IResource> ResourceManager::LoadResourceInline(const Dependencies& deps,
+                                                               const ResourceIdentifier& identifier, bool loadExact,
+                                                               std::shared_ptr<ResourceInitData> initData) {
+    auto request = NormalizeLoadRequest(identifier, initData);
+    auto resource = GetCachedResource(CheckCache(request, loadExact));
+    if (!resource) {
+        resource = LoadResourceImpl(deps, request, loadExact, std::move(initData));
+    }
     if (resource == nullptr) {
         if (identifier.IsPath()) {
             SPDLOG_TRACE("Failed to load resource file at path {}", identifier.GetPath());
@@ -306,12 +803,12 @@ std::shared_ptr<IResource> ResourceManager::LoadResource(const ResourceIdentifie
 
 std::shared_ptr<IResource> ResourceManager::LoadResource(const std::string& filePath, bool loadExact,
                                                          std::shared_ptr<ResourceInitData> initData) {
-    return LoadResource({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, initData);
+    return LoadResource({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, std::move(initData));
 }
 
 std::shared_ptr<IResource> ResourceManager::LoadResource(uint64_t crc, bool loadExact,
                                                          std::shared_ptr<ResourceInitData> initData) {
-    return LoadResource({ crc, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, initData);
+    return LoadResource({ crc, mDefaultCacheOwner, mDefaultCacheArchive }, loadExact, std::move(initData));
 }
 
 std::variant<ResourceManager::ResourceLoadError, std::shared_ptr<IResource>>
@@ -344,8 +841,8 @@ ResourceManager::CheckCache(const std::string& filePath, bool loadExact) {
 }
 
 std::shared_ptr<IResource> ResourceManager::GetCachedResource(const ResourceIdentifier& identifier, bool loadExact) {
-    // Gets the cached resource based on filePath.
-    return GetCachedResource(CheckCache(identifier, loadExact));
+    Operation operation(*this);
+    return operation ? GetCachedResource(CheckCache(identifier, loadExact)) : nullptr;
 }
 
 std::shared_ptr<IResource> ResourceManager::GetCachedResource(const std::string& filePath, bool loadExact) {
@@ -380,14 +877,29 @@ ResourceManager::GetCachedResource(std::variant<ResourceLoadError, std::shared_p
 
 std::shared_ptr<std::vector<std::shared_ptr<IResource>>>
 ResourceManager::LoadResourcesProcess(const ResourceFilter& filter) {
+    Operation operation(*this);
+    return operation ? LoadResourcesImpl(operation.Deps, filter) : nullptr;
+}
+
+std::shared_ptr<std::vector<std::shared_ptr<IResource>>>
+ResourceManager::LoadResourcesImpl(const Dependencies& deps, const ResourceFilter& filter) {
+    if (!deps.Archives) {
+        return nullptr;
+    }
     auto loadedList = std::make_shared<std::vector<std::shared_ptr<IResource>>>();
-    auto fileList = GetArchiveManager()->ListFiles(filter.IncludeMasks, filter.ExcludeMasks);
+    auto fileList = deps.Archives->ListFiles(filter.IncludeMasks, filter.ExcludeMasks);
     loadedList->reserve(fileList->size());
 
-    for (size_t i = 0; i < fileList->size(); i++) {
-        auto fileName = std::string(fileList->operator[](i));
-        auto resource = LoadResource({ fileName, filter.Owner, filter.Parent });
-        loadedList->push_back(resource);
+    for (const auto& fileName : *fileList) {
+        std::shared_ptr<ResourceInitData> initData;
+        auto identifier = NormalizeLoadRequest({ fileName, filter.Owner, filter.Parent }, initData);
+
+        // This may already be executing on the only worker of the pool.
+        auto resource = GetCachedResource(CheckCache(identifier));
+        if (!resource) {
+            resource = LoadResourceImpl(deps, identifier, false, nullptr);
+        }
+        loadedList->push_back(std::move(resource));
     }
 
     return loadedList;
@@ -395,11 +907,9 @@ ResourceManager::LoadResourcesProcess(const ResourceFilter& filter) {
 
 std::shared_future<std::shared_ptr<std::vector<std::shared_ptr<IResource>>>>
 ResourceManager::LoadResourcesAsync(const ResourceFilter& filter, BS::priority_t priority) {
-    return GetThreadPool()->Get()->submit_task(
-        [this, filter]() -> std::shared_ptr<std::vector<std::shared_ptr<IResource>>> {
-            return LoadResourcesProcess(filter);
-        },
-        priority);
+    return Submit([filter](ResourceManager& manager,
+                           const Dependencies& deps) { return manager.LoadResourcesImpl(deps, filter); },
+                  priority);
 }
 
 std::shared_future<std::shared_ptr<std::vector<std::shared_ptr<IResource>>>>
@@ -412,23 +922,30 @@ std::shared_ptr<std::vector<std::shared_ptr<IResource>>> ResourceManager::LoadRe
 }
 
 std::shared_ptr<std::vector<std::shared_ptr<IResource>>> ResourceManager::LoadResources(const ResourceFilter& filter) {
-    return LoadResourcesAsync(filter, BS::pr::highest).get();
+    if (!ShouldLoadInline()) {
+        return LoadResourcesAsync(filter, BS::pr::highest).get();
+    }
+    return LoadResourcesProcess(filter);
 }
 
 void ResourceManager::DirtyResources(const ResourceFilter& filter) {
-    GetThreadPool()->Get()->submit_task([this, filter]() -> void {
-        auto list = GetArchiveManager()->ListFiles(filter.IncludeMasks, filter.ExcludeMasks);
-
-        for (const auto& key : *list.get()) {
-            auto resource = GetCachedResource({ key, filter.Owner, filter.Parent });
-            // If it's a resource, we will set the dirty flag, else we will just unload it.
-            if (resource != nullptr) {
-                resource->Dirty();
-            } else {
-                UnloadResource({ key, filter.Owner, filter.Parent });
+    Submit(
+        [filter](ResourceManager& manager, const Dependencies& deps) {
+            if (!deps.Archives) {
+                return;
             }
-        }
-    });
+            auto list = deps.Archives->ListFiles(filter.IncludeMasks, filter.ExcludeMasks);
+            for (const auto& key : *list) {
+                const ResourceIdentifier identifier{ key, filter.Owner, filter.Parent };
+                auto resource = manager.GetCachedResource(manager.CheckCache(identifier));
+                if (resource) {
+                    resource->Dirty();
+                } else {
+                    manager.EraseCacheEntry(identifier);
+                }
+            }
+        },
+        BS::pr::normal);
 }
 
 void ResourceManager::DirtyResources(const std::string& searchMask) {
@@ -440,7 +957,8 @@ void ResourceManager::UnloadResourcesAsync(const std::string& searchMask, BS::pr
 }
 
 void ResourceManager::UnloadResourcesAsync(const ResourceFilter& filter, BS::priority_t priority) {
-    GetThreadPool()->Get()->submit_task([this, filter]() -> void { UnloadResourcesProcess(filter); }, priority);
+    Submit([filter](ResourceManager& manager, const Dependencies& deps) { manager.UnloadResourcesImpl(deps, filter); },
+           priority);
 }
 
 void ResourceManager::UnloadResources(const std::string& searchMask) {
@@ -452,34 +970,51 @@ void ResourceManager::UnloadResources(const ResourceFilter& filter) {
 }
 
 void ResourceManager::UnloadResourcesProcess(const ResourceFilter& filter) {
-    auto list = GetArchiveManager()->ListFiles(filter.IncludeMasks, filter.ExcludeMasks);
+    Operation operation(*this);
+    if (operation) {
+        UnloadResourcesImpl(operation.Deps, filter);
+    }
+}
 
-    for (const auto& key : *list.get()) {
-        UnloadResource({ key, mDefaultCacheOwner, mDefaultCacheArchive });
+void ResourceManager::UnloadResourcesImpl(const Dependencies& deps, const ResourceFilter& filter) {
+    if (deps.Archives) {
+        auto list = deps.Archives->ListFiles(filter.IncludeMasks, filter.ExcludeMasks);
+        for (const auto& key : *list) {
+            EraseCacheEntry({ key, mDefaultCacheOwner, mDefaultCacheArchive });
+        }
     }
 }
 
 std::shared_ptr<ArchiveManager> ResourceManager::GetArchiveManager() {
-    return mArchiveManager;
+    const std::lock_guard lock(mState->Mutex);
+    return mDependencies.Archives;
 }
 
 std::shared_ptr<ResourceLoader> ResourceManager::GetResourceLoader() {
-    return mResourceLoader;
+    const std::lock_guard lock(mState->Mutex);
+    return mDependencies.Loader;
+}
+
+size_t ResourceManager::EraseCacheEntry(const ResourceIdentifier& identifier) {
+    Cache::node_type retired;
+    {
+        const std::lock_guard lock(mMutex);
+        InvalidatePendingLoad(identifier);
+        retired = mResourceCache.extract(identifier);
+    }
+    return retired.empty() ? 0 : 1;
+}
+
+void ResourceManager::ReplaceCacheEntry(const ResourceIdentifier& identifier, CacheEntry value) {
+    // The value replaced in the map is destroyed after the lock guard unwinds.
+    const std::lock_guard lock(mMutex);
+    InvalidatePendingLoad(identifier);
+    std::swap(mResourceCache[identifier], value);
 }
 
 size_t ResourceManager::UnloadResource(const ResourceIdentifier& identifier) {
-    // Store a shared pointer here so that erase doesn't destruct the resource.
-    // The resource will attempt to load other resources on the destructor, and this will fail because we already hold
-    // the mutex.
-    std::variant<ResourceLoadError, std::shared_ptr<IResource>> value = nullptr;
-    size_t ret = 0;
-    // We can only erase the resource if we have any resources for that owner.
-    if (mResourceCache.contains(identifier)) {
-        const std::lock_guard<std::mutex> lock(mMutex);
-        mResourceCache.erase(identifier);
-    }
-
-    return ret;
+    Operation operation(*this);
+    return operation ? EraseCacheEntry(identifier) : 0;
 }
 
 size_t ResourceManager::UnloadResource(const std::string& filePath) {
@@ -487,17 +1022,28 @@ size_t ResourceManager::UnloadResource(const std::string& filePath) {
 }
 
 void ResourceManager::CacheExternalResource(const std::string& filePath, std::shared_ptr<IResource> resource) {
-    const std::lock_guard<std::mutex> lock(mMutex);
-    mResourceCache[{ filePath, mDefaultCacheOwner, mDefaultCacheArchive }] = resource;
+    Operation operation(*this);
+    if (operation) {
+        ReplaceCacheEntry({ filePath, mDefaultCacheOwner, mDefaultCacheArchive }, std::move(resource));
+    }
 }
 
 bool ResourceManager::WriteResource(const ResourceIdentifier& identifier, const std::vector<uint8_t>& data,
                                     bool unloadFile) {
+    Operation operation(*this);
+    return operation && WriteResourceImpl(operation.Deps, identifier, data, unloadFile);
+}
+
+bool ResourceManager::WriteResourceImpl(const Dependencies& deps, const ResourceIdentifier& identifier,
+                                        const std::vector<uint8_t>& data, bool unloadFile) {
+    if (!deps.Archives) {
+        return false;
+    }
     std::string path;
     if (identifier.IsPath()) {
         path = identifier.GetPath();
     } else {
-        const std::string* resolvedPath = mArchiveManager->HashToString(identifier.GetPathHash());
+        const std::string* resolvedPath = deps.Archives->HashToString(identifier.GetPathHash());
         if (resolvedPath == nullptr) {
             return false;
         }
@@ -507,44 +1053,48 @@ bool ResourceManager::WriteResource(const ResourceIdentifier& identifier, const 
     std::shared_ptr<Archive> archive = identifier.GetParent();
 
     if (!archive) {
-        archive = mArchiveManager->GetArchiveFromFile(path);
+        archive = deps.Archives->GetArchiveFromFile(path);
     }
 
     if (!archive) {
         return false;
     }
 
-    if (!mArchiveManager->WriteFile(archive, path, data)) {
+    if (!deps.Archives->WriteFile(archive, path, data)) {
         return false;
     }
 
     if (unloadFile) {
-        UnloadResource(identifier);
+        EraseCacheEntry(identifier);
     }
 
     return true;
 }
 
 bool ResourceManager::WriteResource(uint64_t hash, const std::vector<uint8_t>& data, bool unloadFile) {
-    const std::string* resolvedPath = mArchiveManager->HashToString(hash);
+    Operation operation(*this);
+    if (!operation || !operation.Deps.Archives) {
+        return false;
+    }
+    const auto& deps = operation.Deps;
+    const std::string* resolvedPath = deps.Archives->HashToString(hash);
     if (resolvedPath == nullptr) {
         return false;
     }
 
     ResourceIdentifier identifier(hash, mDefaultCacheOwner, mDefaultCacheArchive);
 
-    auto archive = mArchiveManager->GetArchiveFromFile(*resolvedPath);
+    auto archive = deps.Archives->GetArchiveFromFile(*resolvedPath);
     if (archive == nullptr) {
         return false;
     }
 
     identifier.SetParent(archive);
-    return WriteResource(identifier, data, unloadFile);
+    return WriteResourceImpl(deps, identifier, data, unloadFile);
 }
 
 bool ResourceManager::OtrSignatureCheck(const char* fileName) {
-    static const char* sOtrSignature = "__OTR__";
-    return strncmp(fileName, sOtrSignature, strlen(sOtrSignature)) == 0;
+    return HasOtrSignature(fileName);
 }
 
 bool ResourceManager::IsAltAssetsEnabled() {
@@ -552,27 +1102,37 @@ bool ResourceManager::IsAltAssetsEnabled() {
 }
 
 void ResourceManager::SetAltAssetsEnabled(bool isEnabled) {
-    mAltAssetsEnabled = isEnabled;
+    Operation operation(*this);
+    if (operation) {
+        mAltAssetsEnabled = isEnabled;
+    }
+}
+
+template <typename Result>
+Result ResourceManager::ReadResource(const ResourceIdentifier& identifier, Result (IResource::*read)()) {
+    const bool loadInline = ShouldLoadInline();
+    // An off-pool load is cancellable until claimed. Acquire the accessor's lease
+    // after any queue wait so shutdown can finish even if the executor is purging.
+    auto loadedOffPool = loadInline ? nullptr : LoadResource(identifier);
+    Operation operation(*this);
+    if (!operation) {
+        return Result{};
+    }
+    auto resource = loadInline ? LoadResourceInline(operation.Deps, identifier) : std::move(loadedOffPool);
+    return resource ? ((*resource).*read)() : Result{};
 }
 
 size_t ResourceManager::GetResourceSize(std::shared_ptr<IResource> resource) {
-    if (resource == nullptr) {
-        return 0;
-    }
-
-    return resource->GetPointerSize();
+    Operation operation(*this);
+    return operation && resource ? resource->GetPointerSize() : 0;
 }
 
 size_t ResourceManager::GetResourceSize(const char* name) {
-    auto resource = LoadResource(name);
-
-    return GetResourceSize(resource);
+    return ReadResource({ name, mDefaultCacheOwner, mDefaultCacheArchive }, &IResource::GetPointerSize);
 }
 
 size_t ResourceManager::GetResourceSize(uint64_t crc) {
-    auto resource = LoadResource(crc);
-
-    return GetResourceSize(resource);
+    return ReadResource({ crc, mDefaultCacheOwner, mDefaultCacheArchive }, &IResource::GetPointerSize);
 }
 
 bool ResourceManager::GetResourceIsCustom(std::shared_ptr<IResource> resource) {
@@ -596,27 +1156,16 @@ bool ResourceManager::GetResourceIsCustom(uint64_t crc) {
 }
 
 void* ResourceManager::GetResourceRawPointer(std::shared_ptr<IResource> resource) {
-    if (resource == nullptr) {
-        return nullptr;
-    }
-
-    return resource->GetRawPointer();
+    Operation operation(*this);
+    return operation && resource ? resource->GetRawPointer() : nullptr;
 }
 
 void* ResourceManager::GetResourceRawPointer(const char* name) {
-    auto resource = LoadResource(name);
-
-    return GetResourceRawPointer(resource);
+    return ReadResource({ name, mDefaultCacheOwner, mDefaultCacheArchive }, &IResource::GetRawPointer);
 }
 
 void* ResourceManager::GetResourceRawPointer(uint64_t crc) {
-    auto resource = LoadResource(crc);
-
-    return GetResourceRawPointer(resource);
-}
-
-std::shared_ptr<ThreadPool> ResourceManager::GetThreadPool() {
-    return mThreadPool;
+    return ReadResource({ crc, mDefaultCacheOwner, mDefaultCacheArchive }, &IResource::GetRawPointer);
 }
 
 } // namespace Ship

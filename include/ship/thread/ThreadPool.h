@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -30,7 +32,7 @@ class ThreadPool : public Component {
      * @param threadCount The number of threads in the pool.
      */
     explicit ThreadPool(size_t threadCount);
-    ~ThreadPool() override = default;
+    ~ThreadPool() override;
 
     /**
      * @brief Returns the underlying thread pool.
@@ -45,7 +47,16 @@ class ThreadPool : public Component {
     void Unpause();
 
   private:
+    friend class ResourceManager;
+    friend struct ThreadPoolSubmissionProbe;
+
+    struct SubmissionQueue;
+    using WorkerLauncher = std::future<void> (*)(std::function<void()>);
+    void SubmitOffPool(std::function<void()> work);
+
     std::shared_ptr<BS::thread_pool> mThreadPool;
+    const std::shared_ptr<SubmissionQueue> mSubmissions;
+    WorkerLauncher mLaunchSubmissionWorker = nullptr;
 };
 
 } // namespace Ship

@@ -21,21 +21,31 @@
 namespace Ship {
 Archive::Archive(const std::string& path, std::shared_ptr<ResourceManager> resourceManager,
                  std::shared_ptr<Keystore> keystore)
-    : mResourceManager(std::move(resourceManager)), mKeystore(std::move(keystore)), mIsInitialized(false),
-      mIsSigned(false), mIsChecksumValid(false), mHasGameVersion(false), mGameVersion(0xFFFFFFFF), mManifest(),
-      mPath(path) {
+    : mKeystore(std::move(keystore)), mResourceManager(resourceManager), mIsInitialized(false), mIsSigned(false),
+      mIsChecksumValid(false), mHasGameVersion(false), mGameVersion(0xFFFFFFFF), mManifest(), mPath(path) {
     mHashes = std::make_shared<std::unordered_map<uint64_t, std::string>>();
 }
 
 Archive::~Archive() {
-    SPDLOG_TRACE("destruct archive: {}", GetPath());
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct archive: {}", GetPath());
+    }
 }
 
 bool Archive::operator==(const Archive& rhs) const {
     return mPath == rhs.mPath;
 }
 
+std::shared_ptr<ArchiveManager> Archive::GetArchiveManager() const {
+    if (auto archives = mArchiveManager.lock()) {
+        return archives;
+    }
+    auto manager = mResourceManager.lock();
+    return manager ? manager->GetArchiveManager() : nullptr;
+}
+
 void Archive::Load() {
+    auto manager = GetArchiveManager();
     bool opened = Open();
 
     auto t = LoadFile("version");
@@ -47,8 +57,8 @@ void Archive::Load() {
         Endianness endianness = (Endianness)reader->ReadUByte();
         reader->SetEndianness(endianness);
         SetGameVersion(reader->ReadUInt32());
-        if (mResourceManager) {
-            isGameVersionValid = mResourceManager->GetArchiveManager()->IsGameVersionValid(GetGameVersion());
+        if (manager) {
+            isGameVersionValid = manager->IsGameVersionValid(GetGameVersion());
         }
 
         if (!isGameVersionValid) {
@@ -79,8 +89,8 @@ void Archive::Load() {
             if (mManifest.GameVersion != 0xFFFFFFFF) {
                 mHasGameVersion = true;
                 SetGameVersion(mManifest.GameVersion);
-                if (mResourceManager) {
-                    isGameVersionValid = mResourceManager->GetArchiveManager()->IsGameVersionValid(GetGameVersion());
+                if (manager) {
+                    isGameVersionValid = manager->IsGameVersionValid(GetGameVersion());
                 }
 
                 if (!isGameVersionValid) {
@@ -107,9 +117,19 @@ void Archive::Unload() {
     SetInitialized(false);
 }
 
+std::optional<std::string> Archive::ResolveHash(uint64_t hash) const {
+    if (auto manager = GetArchiveManager()) {
+        if (const auto* path = manager->HashToString(hash)) {
+            return *path;
+        }
+    }
+    const auto entry = mHashes->find(hash);
+    return entry == mHashes->end() ? std::nullopt : std::make_optional(entry->second);
+}
+
 std::shared_ptr<File> Archive::LoadFile(uint64_t hash) {
-    const std::string& filePath = *mResourceManager->GetArchiveManager()->HashToString(hash);
-    return LoadFile(filePath);
+    const auto path = ResolveHash(hash);
+    return path ? LoadFile(*path) : nullptr;
 }
 
 std::shared_ptr<std::unordered_map<uint64_t, std::string>> Archive::ListFiles() {
@@ -197,12 +217,12 @@ void Archive::Validate() {
         return;
     }
 
-    if (mResourceManager == nullptr) {
-        SPDLOG_WARN("Archive {} could not be validated because no resource manager is available", GetPath());
+    auto manager = GetArchiveManager();
+    if (manager == nullptr) {
+        SPDLOG_WARN("Archive {} could not be validated because no archive manager is available", GetPath());
         return;
     }
 
-    auto manager = mResourceManager->GetArchiveManager();
     std::vector<uint8_t> manifestKey = StringHelper::HexToBytes(mManifest.PublicKey);
 
     if (!keystore->HasKey(manifestKey)) {

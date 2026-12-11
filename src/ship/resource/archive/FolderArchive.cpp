@@ -6,7 +6,6 @@
 
 #include "spdlog/spdlog.h"
 #include "ship/utils/filesystemtools/FileHelper.h"
-#include "ship/resource/ResourceManager.h"
 
 namespace Ship {
 FolderArchive::FolderArchive(const std::string& archivePath, std::shared_ptr<ResourceManager> resourceManager,
@@ -16,7 +15,9 @@ FolderArchive::FolderArchive(const std::string& archivePath, std::shared_ptr<Res
 }
 
 Ship::FolderArchive::~FolderArchive() {
-    SPDLOG_TRACE("destruct folderarchive: {}", GetPath());
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct folderarchive: {}", GetPath());
+    }
 }
 
 bool FolderArchive::Open() {
@@ -45,9 +46,7 @@ std::shared_ptr<File> Ship::FolderArchive::LoadFile(const std::string& filePath)
 }
 
 std::shared_ptr<File> Ship::FolderArchive::LoadFile(uint64_t hash) {
-    const std::string& filePath = *mResourceManager->GetArchiveManager()->HashToString(hash);
-
-    return LoadFileRaw(filePath);
+    return LoadFileRaw(hash);
 }
 
 std::shared_ptr<File> FolderArchive::LoadFileRaw(const std::string& filePath) {
@@ -67,8 +66,7 @@ std::shared_ptr<File> FolderArchive::LoadFileRaw(const std::string& filePath) {
 }
 
 std::shared_ptr<File> FolderArchive::LoadFileRaw(uint64_t hash) {
-    const std::string& filePath = *mResourceManager->GetArchiveManager()->HashToString(hash);
-
-    return LoadFileRaw(filePath);
+    const auto path = ResolveHash(hash);
+    return path ? LoadFileRaw(*path) : nullptr;
 }
 } // namespace Ship

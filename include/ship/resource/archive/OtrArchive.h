@@ -81,6 +81,7 @@ class OtrArchive final : virtual public Archive {
     std::shared_ptr<File> LoadFile(uint64_t hash);
 
   private:
+    std::mutex mHandleMutex;
     HANDLE mHandle;
 };
 } // namespace Ship

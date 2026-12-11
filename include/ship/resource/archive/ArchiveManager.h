@@ -42,9 +42,8 @@ using UntrustedArchiveHandler = std::function<bool(Archive& archive, KeystoreEnt
  * File lookups, directory listings, and game-version validation are all delegated
  * here from the ResourceManager layer.
  *
- * **Required dependencies (constructor-injected):**
- * - **ResourceManager** — used by Archive objects during mount validation.
- * - **Keystore** — used by Archive objects for signature validation.
+ * The optional Keystore is used for signature validation. Mounted archives keep a weak
+ * reference to the ArchiveManager for hash lookups and mount validation.
  *
  * Obtain the instance from
  * `Context::GetChildren().GetFirst<ResourceManager>()->GetArchiveManager()`.
@@ -246,7 +245,7 @@ class ArchiveManager : public Component {
     std::unordered_map<uint64_t, std::string> mHashes;
     std::unordered_set<std::string> mDirectories;
     std::unordered_map<uint64_t, std::shared_ptr<Archive>> mFileToArchive;
-    std::shared_ptr<ResourceManager> mResourceManager;
+    std::weak_ptr<ResourceManager> mResourceManager;
     std::shared_ptr<Keystore> mKeystore;
 #ifdef ENABLE_SCRIPTING
     UntrustedArchiveHandler mUntrustedArchiveHandler;

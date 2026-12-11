@@ -149,6 +149,19 @@ TEST(ArchiveManager, LoadFileMissingReturnsNull) {
     EXPECT_EQ(am.LoadFile("doesnotexist.bin"), nullptr);
 }
 
+TEST(ArchiveManager, MissingLookupsDoNotIndexAbsentFiles) {
+    Ship::ArchiveManager am;
+    auto archive = LoadedArchive("ram://test", { { "existing.bin", "present" } });
+    am.AddArchive(archive);
+
+    EXPECT_EQ(am.LoadFile("alt/missing.bin"), nullptr);
+    EXPECT_FALSE(am.HasFile("alt/missing.bin"));
+    EXPECT_EQ(am.GetArchiveFromFile("missing.bin.meta"), nullptr);
+    EXPECT_FALSE(am.HasFile("missing.bin.meta"));
+    EXPECT_EQ(am.GetArchiveFromFile("existing.bin"), archive);
+    EXPECT_NE(am.LoadFile("existing.bin"), nullptr);
+}
+
 TEST(ArchiveManager, LoadFileEmptyPathReturnsNull) {
     Ship::ArchiveManager am;
     EXPECT_EQ(am.LoadFile(""), nullptr);
@@ -691,6 +704,24 @@ TEST(ResourceManager, UnloadResourceNotCachedIsNoOp) {
     auto& rm = *harness.manager;
     // Unloading a path that was never cached should not crash
     EXPECT_NO_THROW(rm.UnloadResource("path/that/was/never/loaded"));
+}
+
+TEST(ResourceManager, UnloadResourceReleasesOwnershipOutsideTheCacheLock) {
+    auto released = std::make_shared<bool>(false);
+    ResourceManagerHarness harness;
+    auto& rm = *harness.manager;
+    std::weak_ptr<Ship::ResourceManager> manager = harness.manager;
+    rm.CacheExternalResource("external.bin",
+                             std::shared_ptr<Ship::Blob>(new Ship::Blob(), [manager, released](Ship::Blob* blob) {
+                                 if (auto locked = manager.lock()) {
+                                     EXPECT_EQ(locked->GetCachedResource("external.bin"), nullptr);
+                                 }
+                                 *released = true;
+                                 delete blob;
+                             }));
+    EXPECT_EQ(rm.UnloadResource("external.bin"), 1u);
+    EXPECT_TRUE(*released);
+    EXPECT_EQ(rm.UnloadResource("external.bin"), 0u);
 }
 
 TEST(ResourceManager, UnloadResourceByIdentifierIsNoOp) {

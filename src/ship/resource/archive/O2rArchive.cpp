@@ -1,7 +1,6 @@
 #include "ship/resource/archive/O2rArchive.h"
 
 #include "spdlog/spdlog.h"
-#include "ship/resource/ResourceManager.h"
 #include <unordered_map>
 
 namespace Ship {
@@ -12,7 +11,9 @@ O2rArchive::O2rArchive(const std::string& archivePath, std::shared_ptr<ResourceM
 }
 
 O2rArchive::~O2rArchive() {
-    SPDLOG_TRACE("destruct o2rarchive: {}", GetPath());
+    if (auto logger = spdlog::default_logger()) {
+        SPDLOG_LOGGER_TRACE(logger, "destruct o2rarchive: {}", GetPath());
+    }
     Close();
 }
 
@@ -36,8 +37,7 @@ void O2rArchive::ReleaseZipHandle(zip_t* handle) {
 }
 
 std::shared_ptr<File> O2rArchive::LoadFile(uint64_t hash) {
-    const std::string& filePath = *mResourceManager->GetArchiveManager()->HashToString(hash);
-    return LoadFile(filePath);
+    return Archive::LoadFile(hash);
 }
 
 std::shared_ptr<File> O2rArchive::LoadFile(const std::string& filePath) {
