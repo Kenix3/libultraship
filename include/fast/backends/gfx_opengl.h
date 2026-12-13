@@ -25,6 +25,9 @@ class ResourceManager;
 #define FAST_GFX_OPENGL_USE_GLEW
 #include <SDL3/SDL.h>
 #include <GL/glew.h>
+#elif defined(__SWITCH__)
+#include <SDL3/SDL.h>
+#include <glad/glad.h>
 #elif USE_OPENGLES
 #include <SDL3/SDL.h>
 #include <GLES3/gl3.h>

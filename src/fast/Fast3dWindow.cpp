@@ -14,6 +14,10 @@
 #include "fast/backends/gfx_direct3d_common.h"
 #include "fast/backends/gfx_direct3d11.h"
 #include "fast/backends/gfx_window_manager_api.h"
+#ifdef __SWITCH__
+#include "fast/backends/gfx_deko3d.h"
+#include "ship/port/switch/SwitchImpl.h"
+#endif
 
 #include "fast/Fast3dGui.h"
 #include "libultraship/window/gui/GfxDebuggerWindow.h"
@@ -43,7 +47,11 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<FastM
         AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_METAL);
     }
 #endif
+#ifdef __SWITCH__
+    AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_DEKO3D);
+#else
     AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_OPENGL);
+#endif
 }
 
 Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<Ship::Config> config,
@@ -70,10 +78,42 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Config> config,
 
 Fast3dWindow::~Fast3dWindow() {
     SPDLOG_DEBUG("destruct fast3dwindow");
+#ifdef __SWITCH__
+    ShutdownNativeRenderer();
+#else
     mInterpreter->Destroy();
     delete mRenderingApi;
     delete mWindowManagerApi;
+#endif
 }
+
+#ifdef __SWITCH__
+void Fast3dWindow::ShutdownNativeRenderer() {
+    if (!mWindowManagerApi) {
+        return;
+    }
+    if (mSwitchWindowInitialized) {
+        SaveWindowToConfig();
+        mSwitchWindowInitialized = false;
+    }
+    if (auto gui = GetGui()) {
+        gui->ShutDownImGui(this);
+    }
+    // Retire deko3d and release the swapchain before SDL destroys its window.
+    if (mRenderingApi) {
+        static_cast<GfxRenderingAPIDeko3d*>(mRenderingApi)->Shutdown();
+    }
+    if (mInterpreter->mWapi) {
+        mInterpreter->Destroy();
+        mInterpreter->mWapi = nullptr;
+        mInterpreter->mRapi = nullptr;
+    }
+    delete mRenderingApi;
+    delete mWindowManagerApi;
+    mRenderingApi = nullptr;
+    mWindowManagerApi = nullptr;
+}
+#endif
 
 void Fast3dWindow::OnInit(const nlohmann::json& initArgs) {
     Window::OnInit(initArgs);
@@ -95,7 +135,7 @@ void Fast3dWindow::OnInit(const nlohmann::json& initArgs) {
             }
         }
     }
-#elif defined(__ANDROID__) || defined(__IOS__)
+#elif defined(__ANDROID__) || defined(__IOS__) || defined(__SWITCH__)
     gameMode = true;
 #endif
 
@@ -114,6 +154,13 @@ void Fast3dWindow::OnInit(const nlohmann::json& initArgs) {
         width = GetConfig()->GetInt("Window.Width", 640);
         height = GetConfig()->GetInt("Window.Height", 480);
     }
+#ifdef __SWITCH__
+    int displayWidth, displayHeight;
+    Ship::Switch::GetDisplaySize(&displayWidth, &displayHeight);
+    width = displayWidth;
+    height = displayHeight;
+    posX = posY = 0;
+#endif
     SetFullscreenScancode(GetConfig()->GetInt("Shortcuts.Fullscreen", Ship::KbScancode::LUS_KB_F11));
     SetMouseCaptureScancode(GetConfig()->GetInt("Shortcuts.MouseCapture", Ship::KbScancode::LUS_KB_F2));
 
@@ -123,6 +170,9 @@ void Fast3dWindow::OnInit(const nlohmann::json& initArgs) {
     const std::string& windowTitle = GetContext() != nullptr ? GetContext()->GetShortName() : GetName();
     mInterpreter->Init(mWindowManagerApi, mRenderingApi, windowTitle.c_str(), isFullscreen, width, height, posX, posY,
                        GetConsoleVariables(), GetContext()->GetChildren().GetFirst<Ship::ResourceManager>());
+#ifdef __SWITCH__
+    mSwitchWindowInitialized = true;
+#endif
     mWindowManagerApi->SetFullscreenChangedCallback(OnFullscreenChanged);
     mWindowManagerApi->SetKeyboardCallbacks(KeyDown, KeyUp, AllKeysUp);
     mWindowManagerApi->SetMouseCallbacks(MouseButtonDown, MouseButtonUp);
@@ -191,6 +241,15 @@ void Fast3dWindow::InitWindowManager() {
                                                      GetContext()->GetChildren().GetFirst<Ship::ResourceManager>());
             break;
 #endif
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            mWindowManagerApi =
+                new GfxWindowBackendSDL(GetConfig(), GetContext()->GetChildren().GetFirst<Ship::FileDrop>(),
+                                        GetConsoleVariables(), std::dynamic_pointer_cast<Fast::Fast3dGui>(GetGui()));
+            mRenderingApi = new GfxRenderingAPIDeko3d(GetConsoleVariables(),
+                                                      GetContext()->GetChildren().GetFirst<Ship::ResourceManager>());
+            break;
+#endif
         default:
             SPDLOG_ERROR("Could not load the correct rendering backend");
             break;
@@ -202,6 +261,14 @@ void Fast3dWindow::SetTextureFilter(FilteringMode filteringMode) {
 }
 
 void Fast3dWindow::EnableSRGBMode() {
+#ifdef __SWITCH__
+    if (GetWindowBackend() == WindowBackend::FAST3D_SDL_DEKO3D &&
+        static_cast<GfxRenderingAPIDeko3d*>(mRenderingApi)->IsSrgbModeEnabled()) {
+        return;
+    }
+    // Flush old draws and retire their cached combiner-program references.
+    mInterpreter->ShaderCacheClear();
+#endif
     mInterpreter->mRapi->SetSrgbMode();
 }
 
@@ -463,6 +530,10 @@ std::string Fast3dWindow::GetWindowBackendName() {
 #ifdef __APPLE__
         case WindowBackend::FAST3D_SDL_METAL:
             return "Metal";
+#endif
+#ifdef __SWITCH__
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            return "deko3d";
 #endif
         default:
             return "";

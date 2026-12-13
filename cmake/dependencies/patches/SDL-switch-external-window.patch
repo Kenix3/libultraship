@@ -1,0 +1,23 @@
+diff --git a/src/video/switch/SDL_switchvideo.c b/src/video/switch/SDL_switchvideo.c
+index 8742877..4cafbd0 100644
+--- a/src/video/switch/SDL_switchvideo.c
++++ b/src/video/switch/SDL_switchvideo.c
+@@ -239,0 +240 @@ static bool SWITCH_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_
++    const bool opengl = (window->flags & SDL_WINDOW_OPENGL) != 0;
+@@ -245 +246 @@ static bool SWITCH_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_
+-    if (!_this->egl_data) {
++    if (opengl && !_this->egl_data) {
+@@ -257,0 +259 @@ static bool SWITCH_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_
++        SDL_free(window_data);
+@@ -261,3 +263,8 @@ static bool SWITCH_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_
+-    window_data->egl_surface = SDL_EGL_CreateSurface(_this, window, nWindow);
+-    if (window_data->egl_surface == EGL_NO_SURFACE) {
+-        return SDL_SetError("Could not create GLES window surface");
++    // A window with no OpenGL flag lets its external renderer own the native buffers.
++    window_data->egl_surface = EGL_NO_SURFACE;
++    if (opengl) {
++        window_data->egl_surface = SDL_EGL_CreateSurface(_this, window, nWindow);
++        if (window_data->egl_surface == EGL_NO_SURFACE) {
++            SDL_free(window_data);
++            return SDL_SetError("Could not create GLES window surface");
++        }

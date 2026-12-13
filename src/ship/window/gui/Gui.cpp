@@ -151,9 +151,13 @@ void Gui::ImGuiWMInit() {
 }
 
 void Gui::ShutDownImGui(Ship::Window* window) {
+    if (mImGuiIo == nullptr) {
+        return;
+    }
     ImGuiWMShutdown();
     ImGuiBackendShutdown();
     ImGui::DestroyContext();
+    mImGuiIo = nullptr;
 }
 
 void Gui::ImGuiWMShutdown() {
