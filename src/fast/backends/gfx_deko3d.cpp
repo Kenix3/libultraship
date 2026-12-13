@@ -70,6 +70,7 @@ namespace {
 
 constexpr uint32_t kDefaultFrameSlots = 2;
 constexpr uint32_t kMaxFrameSlots = 3;
+constexpr uint32_t kImmediateCmdMemSize = 256 * 1024;
 constexpr uint32_t kCmdMemSize = 4 * 1024 * 1024;
 constexpr uint32_t kCmdMemExtraChunk = 1 * 1024 * 1024;
 constexpr uint32_t kUploadRingSize = 48 * 1024 * 1024;
@@ -784,6 +785,7 @@ struct GfxRenderingAPIDeko3d::Impl {
     // swapchain / framebuffer 0
     DkSwapchain swapchain = nullptr;
     DkImage swapImages[kSwapchainImages]{};
+    bool swapImageInitialized[kSwapchainImages]{};
     ImageAlloc swapMem[kSwapchainImages];
     int swapSlot = -1;
     uint32_t swapWidth = 0, swapHeight = 0;
@@ -894,7 +896,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         readback.Create(device, kReadbackSize, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached);
         {
             DkMemBlockMaker m;
-            dkMemBlockMakerDefaults(&m, device, 256 * 1024);
+            dkMemBlockMakerDefaults(&m, device, kImmediateCmdMemSize);
             m.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
             immCmdMem = dkMemBlockCreate(&m);
         }
@@ -1033,6 +1035,7 @@ struct GfxRenderingAPIDeko3d::Impl {
 
     void CreateSwapchain(uint32_t w, uint32_t h) {
         DKTRACE("CreateSwapchain %ux%u", w, h);
+        const bool initialSwapchain = !swapchain;
         DestroySwapchain();
         NWindow* win = nwindowGetDefault();
         nwindowSetDimensions(win, w, h);
@@ -1053,6 +1056,7 @@ struct GfxRenderingAPIDeko3d::Impl {
             swapMem[i] = images.Alloc(size, align);
             dkImageInitialize(&swapImages[i], &layout, images.Mem(swapMem[i]), swapMem[i].offset);
             ptrs[i] = &swapImages[i];
+            swapImageInitialized[i] = false;
         }
         DkSwapchainMaker sm;
         dkSwapchainMakerDefaults(&sm, device, win, ptrs, kSwapchainImages);
@@ -1062,6 +1066,9 @@ struct GfxRenderingAPIDeko3d::Impl {
         dkSwapchainSetSwapInterval(swapchain, vsync ? 1 : 0);
         swapWidth = w;
         swapHeight = h;
+        if (initialSwapchain && appletGetFocusState() == AppletFocusState_InFocus) {
+            PresentStartupBlack();
+        }
 
         FramebufferDk& fb0 = fbs[0];
         fb0.width = w;
@@ -1073,6 +1080,29 @@ struct GfxRenderingAPIDeko3d::Impl {
         }
         CreateDepthImage(fb0, w, h);
         SPDLOG_INFO("deko3d: swapchain {}x{}", w, h);
+    }
+
+    void PresentStartupBlack() {
+        CheckQueue("startup black");
+        const int slot = dkQueueAcquireImage(queue, swapchain);
+        if (slot < 0 || slot >= static_cast<int>(kSwapchainImages)) {
+            return;
+        }
+
+        dkCmdBufClear(cmdbuf);
+        dkCmdBufAddMemory(cmdbuf, immCmdMem, 0, kImmediateCmdMemSize);
+        DkImageView color;
+        dkImageViewDefaults(&color, &swapImages[slot]);
+        dkCmdBufBindRenderTarget(cmdbuf, &color, nullptr);
+        const DkScissor full = { 0, 0, swapWidth, swapHeight };
+        dkCmdBufSetScissors(cmdbuf, 0, &full, 1);
+        dkCmdBufClearColorFloat(cmdbuf, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmdbuf));
+        dkQueuePresentImage(queue, swapchain, slot);
+        dkQueueFlush(queue);
+        // The first regular draw may reuse the command buffer immediately.
+        dkQueueWaitIdle(queue);
+        swapImageInitialized[slot] = true;
     }
 
     // ------------------------------------------------------------------ frames
@@ -1168,6 +1198,10 @@ struct GfxRenderingAPIDeko3d::Impl {
         curFb = 0;
         vsYScale = 1.0f;
         BeginCommands();
+        if (!swapImageInitialized[swapSlot]) {
+            ClearFramebuffer(true, false);
+            swapImageInitialized[swapSlot] = true;
+        }
 
         if (!pendingUploads.empty()) {
             const uint32_t savedTile = curTile;
@@ -1246,7 +1280,7 @@ struct GfxRenderingAPIDeko3d::Impl {
         cur = s;
         dkCmdBufClear(cmdbuf);
         s->extraCmdUsed = 0;
-        dkCmdBufAddMemory(cmdbuf, immCmdMem, 0, 256 * 1024);
+        dkCmdBufAddMemory(cmdbuf, immCmdMem, 0, kImmediateCmdMemSize);
         phase = FramePhase::Immediate;
         dkCmdBufBarrier(cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     }
