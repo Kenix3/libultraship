@@ -6,7 +6,9 @@ namespace Ship {
 SDLAudioPlayer::~SDLAudioPlayer() {
     SPDLOG_TRACE("destruct SDL audio player");
     DoClose();
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (mOwnsAudioSubsystem) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
 }
 
 void SDLAudioPlayer::DoClose() {
@@ -19,9 +21,16 @@ void SDLAudioPlayer::DoClose() {
 }
 
 bool SDLAudioPlayer::DoInit() {
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        SPDLOG_ERROR("SDL init error: {}", SDL_GetError());
-        return false;
+    return mOutputSuspended || OpenOutput();
+}
+
+bool SDLAudioPlayer::OpenOutput() {
+    if (!mOwnsAudioSubsystem) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            SPDLOG_ERROR("SDL init error: {}", SDL_GetError());
+            return false;
+        }
+        mOwnsAudioSubsystem = true;
     }
 
     // Always open with the correct number of output channels
@@ -34,9 +43,26 @@ bool SDLAudioPlayer::DoInit() {
         return false;
     }
 
-    SPDLOG_INFO("SDL Audio initialized: {} channels, {} Hz", mNumChannels, this->GetSampleRate());
+    if (!SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(mStream))) {
+        SPDLOG_ERROR("SDL_ResumeAudioDevice error: {}", SDL_GetError());
+        DoClose();
+        return false;
+    }
 
-    SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(mStream));
+    SPDLOG_INFO("SDL Audio initialized: {} channels, {} Hz", mNumChannels, this->GetSampleRate());
+    return true;
+}
+
+void SDLAudioPlayer::SuspendOutput() {
+    mOutputSuspended = true;
+    DoClose();
+}
+
+bool SDLAudioPlayer::ResumeOutput() {
+    if (!IsInitialized() || (mStream == nullptr && !OpenOutput())) {
+        return false;
+    }
+    mOutputSuspended = false;
     return true;
 }
 
@@ -47,7 +73,7 @@ int SDLAudioPlayer::Buffered() {
 }
 
 void SDLAudioPlayer::DoPlay(const uint8_t* buf, size_t len) {
-    if (Buffered() < 6000) {
+    if (mStream != nullptr && Buffered() < 6000) {
         // Don't fill the audio buffer too much in case this happens
         SDL_PutAudioStreamData(mStream, buf, static_cast<int>(len));
     }

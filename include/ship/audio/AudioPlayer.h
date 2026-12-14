@@ -105,10 +105,10 @@ class AudioPlayer {
      * @brief Changes the channel mode and reinitialises the audio device.
      *
      * Closes the current device, updates the channel setting, and calls DoInit()
-     * again. If reinitialisation fails the previous channel mode is restored.
+     * again. A backend with suspended output may defer reopening the device.
      *
      * @param channels New channel mode.
-     * @return true if the device was successfully reinitialised.
+     * @return true if the requested mode is already set or DoInit() accepts it.
      */
     bool SetAudioChannels(AudioChannelsSetting channels);
 
