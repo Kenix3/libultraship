@@ -29,7 +29,8 @@ class SDLAudioPlayer final : public AudioPlayer {
 
     /**
      * Discard queued samples and release the playback device until ResumeOutput().
-     * Call on the main thread with Play, Buffered and channel changes quiescent.
+     * Channel changes made while suspended take effect when output reopens.
+     * Call after Init() on the main thread with no concurrent playback, queue reads or channel changes.
      */
     void SuspendOutput();
 
@@ -42,8 +43,8 @@ class SDLAudioPlayer final : public AudioPlayer {
 
   protected:
     /**
-     * @brief Opens the SDL audio device with the configured settings.
-     * @return true if the device was opened successfully.
+     * @brief Opens the SDL audio device with the configured settings unless output is suspended.
+     * @return true if output is suspended or the device was opened successfully.
      */
     bool DoInit() override;
 
@@ -60,6 +61,9 @@ class SDLAudioPlayer final : public AudioPlayer {
     void DoPlay(const uint8_t* buf, size_t len) override;
 
   private:
+    bool OpenOutput();
+
+    bool mOutputSuspended = false;
     bool mOwnsAudioSubsystem = false;
     SDL_AudioStream* mStream = nullptr; ///< Stream bound to the opened SDL audio device.
     int32_t mNumChannels = 2;           ///< Number of output channels (2 for stereo, 6 for 5.1).
