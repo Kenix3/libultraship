@@ -320,12 +320,18 @@ void Fast3dGui::CalculateGameViewport() {
     mainPos.y -= mTemporaryWindowPos.y;
     ImVec2 size = ImGui::GetContentRegionAvail();
     const auto interpreter = mInterpreter.lock().get();
-    interpreter->mCurDimensions.width = (uint32_t)(size.x * mInterpreter.lock()->mCurDimensions.internal_mul);
-    interpreter->mCurDimensions.height = (uint32_t)(size.y * mInterpreter.lock()->mCurDimensions.internal_mul);
     interpreter->mGameWindowViewport.x = (int16_t)mainPos.x;
     interpreter->mGameWindowViewport.y = (int16_t)mainPos.y;
-    interpreter->mGameWindowViewport.width = (int16_t)size.x;
-    interpreter->mGameWindowViewport.height = (int16_t)size.y;
+    interpreter->mGameWindowViewport.width = static_cast<uint32_t>(std::max(1.0f, size.x));
+    interpreter->mGameWindowViewport.height = static_cast<uint32_t>(std::max(1.0f, size.y));
+
+    uint32_t eyeViewportWidth;
+    uint32_t eyeViewportHeight;
+    interpreter->GetStereoEyeViewportDimensions(&eyeViewportWidth, &eyeViewportHeight);
+    interpreter->mCurDimensions.width =
+        static_cast<uint32_t>(eyeViewportWidth * interpreter->mCurDimensions.internal_mul);
+    interpreter->mCurDimensions.height =
+        static_cast<uint32_t>(eyeViewportHeight * interpreter->mCurDimensions.internal_mul);
 
     if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".Enabled",
                                                                            0)) {
@@ -344,13 +350,13 @@ void Fast3dGui::CalculateGameViewport() {
         }
         case 2: { // 240p Widescreen
             constexpr int vertRes = 240;
-            interpreter->mCurDimensions.width = vertRes * size.x / size.y;
+            interpreter->mCurDimensions.width = vertRes * eyeViewportWidth / eyeViewportHeight;
             interpreter->mCurDimensions.height = vertRes;
             break;
         }
         case 3: { // 480p Widescreen
             constexpr int vertRes = 480;
-            interpreter->mCurDimensions.width = vertRes * size.x / size.y;
+            interpreter->mCurDimensions.width = vertRes * eyeViewportWidth / eyeViewportHeight;
             interpreter->mCurDimensions.height = vertRes;
             break;
         }
@@ -378,8 +384,15 @@ void Fast3dGui::DrawGame() {
     ImVec2 pos = ImVec2(0, 0);
     const auto interpreter = mInterpreter.lock().get();
 
-    if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_LOW_RES_MODE, 0) ==
-        1) { // N64 Mode takes priority
+    if (interpreter->IsStereoEnabled()) {
+        // Aspect correction is already included in each eye. Fit the packed pair as a unit.
+        const float aspect = interpreter->GetStereoPresentationAspectRatio();
+        const float width = std::min(size.x, size.y * aspect);
+        const float height = width / aspect;
+        pos = ImVec2(floor((size.x - width) * 0.5f), floor((size.y - height) * 0.5f));
+        size = ImVec2(width, height);
+    } else if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_LOW_RES_MODE, 0) ==
+               1) { // N64 Mode takes priority
         const float sw = size.y * 320.0f / 240.0f;
         pos = ImVec2(floor(size.x / 2 - sw / 2), 0);
         size = ImVec2(sw, size.y);
@@ -424,8 +437,6 @@ void Fast3dGui::DrawGame() {
 }
 
 void Fast3dGui::ApplyResolutionChanges() {
-    ImVec2 size = ImGui::GetContentRegionAvail();
-
     const float aspectRatioX = Ship::Context::GetRawInstance()->GetConsoleVariables()->GetFloat(
         CVAR_PREFIX_ADVANCED_RESOLUTION ".AspectRatioX", 16.0f);
     const float aspectRatioY = Ship::Context::GetRawInstance()->GetConsoleVariables()->GetFloat(
@@ -445,18 +456,20 @@ void Fast3dGui::ApplyResolutionChanges() {
     uint32_t newHeight;
     const auto interpreter = mInterpreter.lock().get();
     interpreter->GetCurDimensions(&newWidth, &newHeight);
+    uint32_t eyeViewportWidth;
+    uint32_t eyeViewportHeight;
+    interpreter->GetStereoEyeViewportDimensions(&eyeViewportWidth, &eyeViewportHeight);
 
     if (verticalResolutionToggle) { // Use fixed vertical resolution
         if (aspectRatioIsEnabled) {
             newWidth = uint32_t(float(verticalPixelCount / aspectRatioY) * aspectRatioX);
         } else {
-            newWidth = uint32_t(float(verticalPixelCount * size.x / size.y));
+            newWidth = uint32_t(float(verticalPixelCount * eyeViewportWidth / eyeViewportHeight));
         }
         newHeight = verticalPixelCount;
     } else { // Use the window's resolution
         if (aspectRatioIsEnabled) {
-            if (((float)interpreter->mGameWindowViewport.height / interpreter->mGameWindowViewport.width) <
-                (aspectRatioY / aspectRatioX)) {
+            if ((static_cast<float>(eyeViewportHeight) / eyeViewportWidth) < (aspectRatioY / aspectRatioX)) {
                 // when pillarboxed
                 newWidth = uint32_t(float(interpreter->mCurDimensions.height / aspectRatioY) * aspectRatioX);
             } else { // when letterboxed

@@ -1015,36 +1015,24 @@ void GfxRenderingAPIDX11::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX
     region.front = 0;
     region.back = 1;
 
-    // We can't region copy a multi-sample texture to a single sample texture
-    if (fb_src.msaa_level <= 1) {
-        mContext->CopySubresourceRegion(td_dst.texture.Get(), dstX0, dstY0, 0, 0, td_src.texture.Get(), 0, &region);
-    } else {
-        // Setup a temporary texture
-        TextureData td_resolved;
-        td_resolved.width = td_src.width;
-        td_resolved.height = td_src.height;
-
-        D3D11_TEXTURE2D_DESC texture_desc;
-        texture_desc.Width = td_src.width;
-        texture_desc.Height = td_src.height;
-        texture_desc.Usage = D3D11_USAGE_DEFAULT;
-        texture_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        texture_desc.CPUAccessFlags = 0;
-        texture_desc.MiscFlags = 0;
-        texture_desc.ArraySize = 1;
-        texture_desc.MipLevels = 1;
-        texture_desc.SampleDesc.Count = 1;
-        texture_desc.SampleDesc.Quality = 0;
-
-        ThrowIfFailed(mDevice->CreateTexture2D(&texture_desc, nullptr, td_resolved.texture.GetAddressOf()));
-
-        // Resolve multi-sample to temporary
-        mContext->ResolveSubresource(td_resolved.texture.Get(), 0, td_src.texture.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-        // Then copy the region to the destination
-        mContext->CopySubresourceRegion(td_dst.texture.Get(), dstX0, dstY0, 0, 0, td_resolved.texture.Get(), 0,
-                                        &region);
+    // Resolve before a region copy. Both eyes can reuse the same single-sample texture.
+    ID3D11Texture2D* source = td_src.texture.Get();
+    if (fb_src.msaa_level > 1) {
+        if (mRegionResolve.width != td_src.width || mRegionResolve.height != td_src.height) {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = td_src.width;
+            desc.Height = td_src.height;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            ThrowIfFailed(mDevice->CreateTexture2D(&desc, nullptr, mRegionResolve.texture.ReleaseAndGetAddressOf()));
+            mRegionResolve.width = td_src.width;
+            mRegionResolve.height = td_src.height;
+        }
+        mContext->ResolveSubresource(mRegionResolve.texture.Get(), 0, source, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        source = mRegionResolve.texture.Get();
     }
+    mContext->CopySubresourceRegion(td_dst.texture.Get(), 0, dstX0, dstY0, 0, source, 0, &region);
 }
 
 void GfxRenderingAPIDX11::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_t height, uint16_t* rgba16_buf) {
