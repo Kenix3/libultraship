@@ -3,7 +3,9 @@
 #include "ship/utils/color.h"
 #include <nlohmann/json.hpp>
 #include <stdint.h>
+#include <atomic>
 #include <memory>
+#include <shared_mutex>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -72,6 +74,26 @@ class ConsoleVariable {
      * @param defaultValue Value to return when the CVar is absent.
      */
     float GetFloat(const char* name, float defaultValue);
+
+    /**
+     * @brief Overrides what GetInteger returns for a CVar. The stored value, the one Save writes, doesn't change.
+     * @param name  CVar name.
+     * @param value Value to return until ClearOverride.
+     */
+    void SetOverrideInteger(const char* name, int32_t value);
+
+    /**
+     * @brief Overrides what GetFloat returns for a CVar. The stored value, the one Save writes, doesn't change.
+     * @param name  CVar name.
+     * @param value Value to return until ClearOverride.
+     */
+    void SetOverrideFloat(const char* name, float value);
+
+    /**
+     * @brief Removes a CVar's override, so its getters return the stored value again.
+     * @param name CVar name.
+     */
+    void ClearOverride(const char* name);
 
     /**
      * @brief Returns the string value of a CVar, or the default if not found or wrong type.
@@ -209,5 +231,15 @@ class ConsoleVariable {
         }
     };
     std::unordered_map<std::string, std::shared_ptr<CVar>, TransparentStringHash, TransparentStringEqual> mVariables;
+
+    struct Override {
+        ConsoleVariableType Type;
+        int32_t Integer;
+        float Float;
+    };
+    // Written from one thread while others read. The lock guards them, and the flag skips it while there are none.
+    std::unordered_map<std::string, Override, TransparentStringHash, TransparentStringEqual> mOverrides;
+    std::shared_mutex mOverridesMutex;
+    std::atomic<bool> mHasOverrides = false;
 };
 } // namespace Ship

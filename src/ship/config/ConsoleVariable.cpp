@@ -26,6 +26,14 @@ std::shared_ptr<CVar> ConsoleVariable::Get(const char* name) {
 }
 
 int32_t ConsoleVariable::GetInteger(const char* name, int32_t defaultValue) {
+    if (mHasOverrides.load(std::memory_order_acquire)) {
+        std::shared_lock lock(mOverridesMutex);
+        auto it = mOverrides.find(name);
+        if (it != mOverrides.end() && it->second.Type == ConsoleVariableType::Integer) {
+            return it->second.Integer;
+        }
+    }
+
     auto variable = Get(name);
 
     if (variable != nullptr && variable->Type == ConsoleVariableType::Integer) {
@@ -36,6 +44,14 @@ int32_t ConsoleVariable::GetInteger(const char* name, int32_t defaultValue) {
 }
 
 float ConsoleVariable::GetFloat(const char* name, float defaultValue) {
+    if (mHasOverrides.load(std::memory_order_acquire)) {
+        std::shared_lock lock(mOverridesMutex);
+        auto it = mOverrides.find(name);
+        if (it != mOverrides.end() && it->second.Type == ConsoleVariableType::Float) {
+            return it->second.Float;
+        }
+    }
+
     auto variable = Get(name);
 
     if (variable != nullptr && variable->Type == ConsoleVariableType::Float) {
@@ -43,6 +59,24 @@ float ConsoleVariable::GetFloat(const char* name, float defaultValue) {
     }
 
     return defaultValue;
+}
+
+void ConsoleVariable::SetOverrideInteger(const char* name, int32_t value) {
+    std::unique_lock lock(mOverridesMutex);
+    mOverrides[name] = { ConsoleVariableType::Integer, value, 0.0f };
+    mHasOverrides.store(true, std::memory_order_release);
+}
+
+void ConsoleVariable::SetOverrideFloat(const char* name, float value) {
+    std::unique_lock lock(mOverridesMutex);
+    mOverrides[name] = { ConsoleVariableType::Float, 0, value };
+    mHasOverrides.store(true, std::memory_order_release);
+}
+
+void ConsoleVariable::ClearOverride(const char* name) {
+    std::unique_lock lock(mOverridesMutex);
+    mOverrides.erase(name);
+    mHasOverrides.store(!mOverrides.empty(), std::memory_order_release);
 }
 
 const char* ConsoleVariable::GetString(const char* name, const char* defaultValue) {
