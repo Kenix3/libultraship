@@ -7,7 +7,9 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <stdio.h>
-#ifndef _WIN32
+#if defined(__SWITCH__)
+#include "ship/port/switch/SwitchImpl.h"
+#elif !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 
@@ -31,6 +33,9 @@
 #include "fast/lus_gbi.h"
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
+#ifdef __SWITCH__
+#include "fast/backends/gfx_deko3d.h"
+#endif
 
 #include "ship/window/gui/Gui.h"
 #include "ship/resource/ResourceManager.h"
@@ -490,6 +495,25 @@ void Interpreter::TextureCacheClear() {
 }
 
 void Interpreter::ShaderCacheClear() {
+#ifdef __SWITCH__
+    if (auto* deko3d = dynamic_cast<GfxRenderingAPIDeko3d*>(mRapi)) {
+        const bool canRetire = deko3d->CanRetireFast3dShaders();
+        if (canRetire) {
+            // Keep the current program and combiner alive until the pending batch is recorded.
+            Flush();
+        } else {
+            mBufVboLen = 0;
+            mBufVboNumTris = 0;
+        }
+        mColorCombinerPool.clear();
+        mPrevCombiner = mColorCombinerPool.end();
+        mRenderingState.mShaderProgram = nullptr;
+        if (canRetire) {
+            deko3d->RetireFast3dShaders();
+        }
+        return;
+    }
+#endif
     mRapi->ClearShaderCache();
 }
 
@@ -1972,7 +1996,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     ColorCombiner* comb = LookupOrCreateColorCombiner(key);
 
     uint32_t tm = 0;
-    uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
+    // Two-cycle shader layouts can reserve UVs for a slot the combiner does not resolve.
+    uint32_t tex_width[2] = { 1, 1 };
+    uint32_t tex_height[2] = { 1, 1 };
+    uint32_t tex_width2[2], tex_height2[2];
     uint32_t effective_tile[2];
 
     for (int i = 0; i < 2; i++) {
@@ -4017,6 +4044,9 @@ static bool IsValidResolvedAddress(uintptr_t addr) {
     HMODULE module = nullptr;
     return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                               reinterpret_cast<LPCSTR>(addr), &module) != 0;
+#elif defined(__SWITCH__)
+    // No dladdr on Switch; ask the kernel whether the address lies in a mapped code/data image.
+    return Ship::Switch::IsModuleAddress(addr);
 #else
     // For non-Windows platforms, check whether the address belongs to a loaded object.
     Dl_info info;
@@ -5574,9 +5604,15 @@ extern "C" void gfx_texture_cache_clear() {
 }
 
 extern "C" void gfx_shader_cache_clear() {
-    auto instance = Fast::mInstance.lock().get();
+    auto instance = Fast::mInstance.lock();
+#ifdef __SWITCH__
+    if (dynamic_cast<Fast::GfxRenderingAPIDeko3d*>(instance->GetCurrentRenderingAPI())) {
+        instance->ShaderCacheClear();
+        return;
+    }
+#endif
     instance->mColorCombinerPool.clear();
-    instance->mPrevCombiner = Fast::mInstance.lock().get()->mColorCombinerPool.end();
+    instance->mPrevCombiner = instance->mColorCombinerPool.end();
     instance->mRenderingState.mShaderProgram = nullptr;
     instance->mRapi->ClearShaderCache();
 }
