@@ -2322,7 +2322,7 @@ ResourceFactoryXMLDisplayListV0::ReadResource(std::shared_ptr<Ship::File> file,
                 dl->Strings.push_back(shaderCopy);
                 strcpy(shaderCopy, shader);
 
-                GsSPPushShader(dl->Instructions, shaderCopy);
+                g = GsSPPushShader(shaderCopy);
             }
         } else if (childName == "PopShader") {
             g = GsSPPopShader();
