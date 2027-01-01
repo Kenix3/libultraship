@@ -51,6 +51,18 @@ if (NOT ${spdlog_FOUND})
     FetchContent_MakeAvailable(spdlog)
 endif()
 
+#=================== zstd =====================
+find_package(zstd QUIET)
+if (NOT ${zstd_FOUND})
+    FetchContent_Declare(
+        zstd
+        GIT_REPOSITORY https://github.com/meta/zstd.git
+        GIT_TAG v1.6.0
+        OVERRIDE_FIND_PACKAGE
+    )
+    FetchContent_MakeAvailable(zstd)
+endif()
+
 #=================== libzip ===================
 find_package(libzip QUIET)
 if (NOT ${libzip_FOUND})
